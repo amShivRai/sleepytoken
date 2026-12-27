@@ -84,6 +84,16 @@ impl Matcher {
     }
 }
 
+pub fn offline(output: &str) -> bool {
+    static OFFLINE: OnceLock<Option<Regex>> = OnceLock::new();
+    output.len() <= 4096
+        && re(
+            &OFFLINE,
+            r"\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH)\b|(?i:check your (?:internet|network))|error sending request for url",
+        )
+        .is_some_and(|re| re.is_match(output))
+}
+
 fn last_chars(text: &str, n: usize) -> &str {
     if text.len() <= n {
         return text;
@@ -497,6 +507,26 @@ mod tests {
             "Added a note about the Claude AI usage limit to the README. Tests pass.",
         ] {
             assert!(!m.hit(text, ExitStatus::Ok, 80), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_run_that_ends_on_a_lost_connection_is_offline() {
+        for text in [
+            "API Error: Can't reach the API server \u{2014} check your internet or DNS (ENOTFOUND)",
+            "API Error: Connection dropped (ECONNRESET)",
+            "ERROR: stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)",
+        ] {
+            assert!(offline(text), "{text}");
+            let len = text.len() as u64;
+            assert!(
+                !Matcher::new(&[]).hit(text, ExitStatus::Failed, len),
+                "{text}"
+            );
+        }
+        let long = format!("{}Error: read ECONNRESET", "ok 1 test\n".repeat(500));
+        for text in ["Error: connect ECONNREFUSED 127.0.0.1:3000", &long] {
+            assert!(!offline(text), "{text}");
         }
     }
 

@@ -513,6 +513,12 @@ fn real_main(cli: Cli) -> Result<()> {
                     continue;
                 }
                 ui::safe_print!("  {} ", ui::bold(&format!("{:<8}", agent.name)));
+                if let Some(problem) =
+                    agents::setup_problem(&agent, |k| std::env::var(k).ok(), &util::home())
+                {
+                    ui::safe_println!("{}", ui::amber(problem));
+                    continue;
+                }
                 let _ = std::io::stdout().flush();
                 let usage = usage::read(&agent);
                 ui::safe_println!("{}", night::usage_line(&agent, &usage));
@@ -808,11 +814,13 @@ pub(crate) fn status_json(cfg: &config::Config) -> serde_json::Value {
         .filter(|a| listed(a))
         .map(|agent| {
             let enabled = !agents::is_disabled(cfg, &agent.name);
-            let usage = agent
-                .path
-                .as_ref()
-                .filter(|_| enabled)
-                .map(|_| usage::read(agent));
+            let usage = agent.path.as_ref().filter(|_| enabled).map(|_| {
+                let problem =
+                    agents::setup_problem(agent, |k| std::env::var(k).ok(), &util::home());
+                let mut usage = usage::read(agent);
+                usage.note = problem.map(str::to_string).or(usage.note);
+                usage
+            });
             agent_status_json(&agent.name, agent.path.is_some(), enabled, usage.as_ref())
         })
         .collect();

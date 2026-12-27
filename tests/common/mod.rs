@@ -22,6 +22,16 @@ pub fn sleepytoken(home: &Path) -> Command {
         "JIRA_API_TOKEN",
         "LINEAR_API_KEY",
         "NOTION_TOKEN",
+        "AIDER_MODEL",
+        "AIDER_API_KEY",
+        "AIDER_OPENAI_API_KEY",
+        "AIDER_ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "VERTEXAI_PROJECT",
     ] {
         cmd.env_remove(var);
     }

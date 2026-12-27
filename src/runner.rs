@@ -35,6 +35,7 @@ pub enum TickAction {
 pub enum Outcome {
     Ok,
     Limit(Option<DateTime<Local>>),
+    Offline,
     Reserved,
     StopCondition {
         name: String,
@@ -190,6 +191,8 @@ pub fn invoke(
     }
     if status.success() {
         Outcome::Ok
+    } else if limits::offline(after_prompt(&tail, prompt)) {
+        Outcome::Offline
     } else {
         let last = tail
             .lines()
@@ -207,6 +210,14 @@ pub fn invoke(
             format!("{how}: {}", util::cut(last, 120))
         })
     }
+}
+
+fn after_prompt<'a>(tail: &'a str, prompt: &str) -> &'a str {
+    prompt
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .and_then(|line| tail.rsplit_once(line))
+        .map_or(tail, |(_, after)| after)
 }
 
 /// The signal that ended the process, where the platform reports one.
@@ -741,5 +752,19 @@ mod windows_tests {
             std::fs::read_to_string(work.join("prompt.txt")).unwrap(),
             prompt
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_printed_back_is_not_the_agents_own_output() {
+        let prompt = "retry on ETIMEDOUT\nkeep notes in NOTES.md";
+        let echoed = format!("user\n{prompt}\nERROR: not signed in");
+        assert_eq!(after_prompt(&echoed, prompt), "\nERROR: not signed in");
+        assert_eq!(after_prompt("not signed in", prompt), "not signed in");
+        assert_eq!(after_prompt("hi\nENOTFOUND", "hi\n\n"), "\nENOTFOUND");
     }
 }

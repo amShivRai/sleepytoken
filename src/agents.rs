@@ -580,6 +580,38 @@ fn sandbox_problem(name: &str, over: &AgentOverride) -> Option<&'static str> {
     }
 }
 
+pub fn setup_problem(
+    agent: &Agent,
+    env: impl Fn(&str) -> Option<String>,
+    home: &Path,
+) -> Option<&'static str> {
+    const KEYS: [&str; 10] = [
+        "AIDER_MODEL",
+        "AIDER_API_KEY",
+        "AIDER_OPENAI_API_KEY",
+        "AIDER_ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "VERTEXAI_PROJECT",
+    ];
+    const FILES: [&str; 3] = [".aider.conf.yml", ".env", ".aider/oauth-keys.env"];
+    let aider = BUILTINS.iter().find(|b| b.name == "aider")?;
+    let plain = agent
+        .command
+        .iter()
+        .all(|part| aider.command.contains(&part.as_str()));
+    let ready = KEYS
+        .iter()
+        .any(|key| env(key).is_some_and(|value| !value.trim().is_empty()))
+        || FILES.iter().any(|file| home.join(file).is_file());
+    (plain && !ready).then_some(
+        "no model or API key · set a key like OPENAI_API_KEY, or AIDER_MODEL, or write them in ~/.aider.conf.yml",
+    )
+}
+
 /// What is wrong with the account settings (`like`, `config_dir`), `network` and `sandbox` of the enabled
 /// agents in the config, as `(agent, message)`. An agent with a message here is left out of the night.
 /// `env` reads the variables that move the files of the built-in agents.
@@ -1417,6 +1449,32 @@ command = ["/bin/echo"]
 
     fn find(agents: &[Agent], name: &str) -> Agent {
         agents.iter().find(|a| a.name == name).unwrap().clone()
+    }
+
+    #[test]
+    fn aider_is_ready_only_with_a_model_or_a_key() {
+        let home = tempfile::tempdir().unwrap();
+        let ready = |cfg: &str, var: &str, value: &str| {
+            let aider = find(&with_disabled(&cfg_from(cfg)), "aider");
+            let env = |key: &str| (key == var).then(|| value.to_string());
+            setup_problem(&aider, env, home.path()).is_none()
+        };
+        assert!(!ready("", "", ""));
+        assert!(!ready("", "OPENAI_API_KEY", " "));
+        assert!(!ready("", "GROQ_API_KEY", "x"), "names no model");
+        for key in ["AIDER_MODEL", "AIDER_API_KEY", "OPENROUTER_API_KEY"] {
+            assert!(ready("", key, "x"), "{key}");
+        }
+        let copy = "[agents.aider]\ncommand = [\"aider\", \"--yes-always\", \"--message\", \"{prompt}\"]\n";
+        assert!(!ready(copy, "", ""));
+        let model = "[agents.aider]\ncommand = [\"aider\", \"--model\", \"ollama/qwen3\", \"--message\", \"{prompt}\"]\n";
+        assert!(ready(model, "", ""));
+        for agent in with_disabled(&Config::default()) {
+            let problem = setup_problem(&agent, |_| None, home.path());
+            assert_eq!(problem.is_some(), agent.name == "aider", "{}", agent.name);
+        }
+        std::fs::write(home.path().join(".aider.conf.yml"), "model: gpt-5\n").unwrap();
+        assert!(ready("", "", ""));
     }
 
     fn problem(cfg: &Config) -> String {

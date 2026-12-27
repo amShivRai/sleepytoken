@@ -178,6 +178,8 @@ fn agent_end_state(a: &AgentState, end: DateTime<Local>) -> String {
         note.clone()
     } else if a.retired && a.morning_reserved {
         "kept its morning reserve".to_string()
+    } else if a.offline {
+        "could not reach the network".to_string()
     } else if let Some(u) = a.blocked_until.filter(|u| *u > end) {
         // A weekly window can reset days after the night: then the day is named too, so
         // `until Wed 09:00` does not read as this morning.
@@ -448,6 +450,7 @@ mod tests {
             },
             usage: crate::usage::Usage::default(),
             blocked_until: None,
+            offline: false,
             stop_until: None,
             stop_next_check: None,
             stop_note: None,

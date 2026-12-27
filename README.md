@@ -147,11 +147,18 @@ Where a budget is readable, sleepytoken plans with it: an agent already at its l
 reset, and the picker runs on the agent with the most left. Where it is not, the agent runs until it
 says stop, or until a custom `[stops.<name>]` command says to stop (see [Config](#config)). Either way, a limit message ends that agent's turn, its task goes back in the queue with
 its notes, and the agent comes back when its window resets, if that is before your wake time.
+A run that ends because the network is down is handled the same way: the log says
+`offline · retrying at 02:45`, and the agent tries again after 5 minutes.
 `reserve_percent` holds an agent back by its 5-hour window, or by the week when that is all it
 reports; `weekly_reserve_percent` holds it back by the week whatever the 5-hour window says.
 For `agy` that is the week of the one model group sleepytoken reads: `--model` in `command` picks
 it, else it is the group with the least left in any window. `--reserve` does not change the weekly
 reserve.
+
+Aider takes part only with a model or an API key: a key like `OPENAI_API_KEY`, `AIDER_MODEL`, a
+`~/.aider.conf.yml`, or `--model` in its `command`. With none of them it would open a browser to log
+in and wait there on every run, so the night leaves it out, and `sleepytoken status` says what to set.
+A model or key that only a repository's own `.aider.conf.yml` or `.env` sets is not seen.
 
 ### Where the ideas come from
 
@@ -393,8 +400,8 @@ Set `SLEEPYTOKEN_HOME=/some/folder` to move that whole folder instead, for examp
   logins you already have. When a provider says the limit is reached, that agent stops until its
   window resets.
 - **Stops on its own.** Each run is cut off after `run_minutes`, an agent that fails three times in a
-  row is stopped for the night, and everything ends at your wake time. Ctrl-C stops all agents and
-  still writes the report.
+  row is stopped for the night (being offline does not count), and everything ends at your wake time.
+  Ctrl-C stops all agents and still writes the report.
 
 ## How it works
 

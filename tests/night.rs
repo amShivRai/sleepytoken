@@ -372,6 +372,209 @@ fn a_night_hands_work_over_when_an_agent_hits_its_limit() {
 
 #[cfg(unix)]
 #[test]
+fn an_offline_agent_gives_its_task_back_and_counts_no_failure() {
+    let (_tmp, root, config) = setup();
+    let offline = root.join("offline.sh");
+    std::fs::write(
+        &offline,
+        "#!/bin/sh\necho 'API Error: Connection dropped (ECONNRESET)'\nexit 1\n",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}[agents.offline]\ncommand = {}\n",
+            agent_cmd(&offline)
+        ),
+    )
+    .unwrap();
+    let pin = sleepytoken(&root, &config)
+        .args(["pin", "write a haiku about tokens"])
+        .output()
+        .unwrap();
+    assert!(pin.status.success());
+    let out_dir = root.join("nights");
+    let out = sleepytoken(&root, &config)
+        .args([
+            "run",
+            "tiny offline test",
+            "--for",
+            "3m",
+            "--agents",
+            "offline,steady",
+            "--max-tasks",
+            "2",
+            "--out",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let night = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let tasks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(night.join("tasks.json")).unwrap()).unwrap();
+    let tasks = tasks.as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{stdout}");
+    for t in tasks {
+        assert_eq!(t["status"], "done", "{stdout}");
+        assert_eq!(t["failures"], 0, "{stdout}");
+    }
+    let offline_runs: u64 = tasks.iter().map(|t| t["stop_runs"].as_u64().unwrap()).sum();
+    assert_eq!(offline_runs, 1, "{stdout}");
+    let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
+    assert!(events.contains("offline · retrying at "), "{events}");
+    assert!(!events.contains(r#""kind":"fail""#), "{events}");
+    assert!(!events.contains(r#""kind":"retire""#), "{events}");
+    let report = std::fs::read_to_string(night.join("REPORT.md")).unwrap();
+    assert!(report.contains("could not reach the network"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pick_without_a_network_holds_the_agent_back() {
+    let (_tmp, root, config) = setup();
+    let ideas: String = (1..=30)
+        .map(|n| format!("- [ ] Build tool number {n} that counts the words in a folder\n"))
+        .collect();
+    std::fs::write(root.join("notes/ideas.md"), format!("# Ideas\n{ideas}")).unwrap();
+    let patchy = root.join("patchy.sh");
+    std::fs::write(
+        &patchy,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  *\"choosing work\"*) echo \"$1\"; echo 'API Error: Connection dropped (ECONNRESET)'; exit 1 ;;\nesac\nexec sh '{}' \"$1\"\n",
+            root.join("steady.sh").display()
+        ),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("first_pick = 2", "first_pick = 1");
+    std::fs::write(
+        &config,
+        format!("{text}[agents.patchy]\ncommand = {}\n", agent_cmd(&patchy)),
+    )
+    .unwrap();
+    for (args, done) in [(&["run"][..], 0), (&["run", "tiny pick test"][..], 1)] {
+        let out_dir = root.join(format!("nights-{done}"));
+        let out = sleepytoken(&root, &config)
+            .args(args)
+            .args(["--for", "1m", "--agents", "patchy", "--out"])
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let night = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
+        assert!(events.contains("offline · retrying at "), "{events}");
+        assert!(events.contains("after your wake time"), "{events}");
+        assert_eq!(events.matches(r#""kind":"done""#).count(), done, "{events}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn aider_without_a_model_or_a_key_is_never_started() {
+    let (_tmp, root, config) = setup();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let started = root.join("aider-started");
+    write_stop_script(
+        &bin.join("aider"),
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nfor last; do :; done\nexec sh '{}' \"$last\"\n",
+            started.display(),
+            root.join("steady.sh").display()
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let missing = "no model or API key · set a key like OPENAI_API_KEY";
+    let night = |agents: &str, out: &str| {
+        let mut cmd = sleepytoken(&root, &config);
+        cmd.env("PATH", &path)
+            .args(["run", "tiny aider test", "--for", "1m", "--max-tasks", "1"])
+            .args(["--agents", agents, "--out"])
+            .arg(root.join(out));
+        cmd
+    };
+
+    let alone = night("aider", "alone").output().unwrap();
+    let stderr = String::from_utf8_lossy(&alone.stderr);
+    assert!(!alone.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("no agent is ready to work (aider: {missing}")),
+        "{stderr}"
+    );
+    assert!(!root.join("alone").exists());
+
+    let both = night("aider,steady", "both").output().unwrap();
+    let stdout = String::from_utf8_lossy(&both.stdout);
+    assert!(both.status.success(), "{stdout}");
+    assert!(stdout.contains(&format!("aider    {missing}")), "{stdout}");
+    assert!(stdout.contains("1 done"), "{stdout}");
+    let folder = std::fs::read_dir(root.join("both"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report = std::fs::read_to_string(folder.join("REPORT.md")).unwrap();
+    assert!(report.contains(missing), "{report}");
+
+    let status = |args: &[&str]| {
+        let out = sleepytoken(&root, &config)
+            .env("PATH", &bin)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let text = status(&["status"]);
+    assert!(text.contains(&format!("aider    {missing}")), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&status(&["status", "--json"])).unwrap();
+    let aider = json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "aider")
+        .unwrap();
+    assert!(aider["note"].as_str().unwrap().contains(missing), "{aider}");
+    assert!(
+        !started.exists(),
+        "aider was started without a model or key"
+    );
+
+    let ready = night("aider", "ready")
+        .env("OPENAI_API_KEY", "test")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ready.stdout);
+    assert!(stdout.contains("1 done"), "{stdout}");
+    assert!(started.exists(), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
 fn an_empty_night_has_a_readable_report() {
     let (_tmp, root, config) = setup();
     std::fs::remove_file(root.join("notes/ideas.md")).unwrap();
@@ -1478,19 +1681,67 @@ fn a_stop_check_that_finishes_after_wake_does_not_start_a_task() {
     assert!(!events.contains(r#""kind":"phase""#), "{events}");
 }
 
-#[test]
-fn failed_preparation_restores_selected_pins_in_order() {
-    let (_tmp, root, config) = setup();
-    let task = root.join("continued");
+fn unusable_task(root: &Path, name: &str) -> String {
+    let task = root.join(name);
     std::fs::create_dir_all(&task).unwrap();
     std::fs::write(task.join("TASK.md"), "# Continue this\nKind: build\n").unwrap();
     std::fs::write(task.join(".sleepytoken"), "occupied").unwrap();
+    format!("continue {}", task.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pin_that_cannot_be_prepared_stays_queued_and_the_rest_runs() {
+    let (_tmp, root, config) = setup();
+    std::fs::remove_file(root.join("notes/ideas.md")).unwrap();
+    let broken = unusable_task(&root, "continued");
     std::fs::create_dir_all(root.join("state")).unwrap();
     let queue = root.join("state/queue.md");
-    let original = format!(
-        "- first pin\n- continue {}\n- waiting pin\n",
-        task.display()
+    std::fs::write(
+        &queue,
+        format!("- first pin\n- {broken}\n- third pin\n- waiting pin\n"),
+    )
+    .unwrap();
+    let run = sleepytoken(&root, &config)
+        .args([
+            "run",
+            "--for",
+            "1m",
+            "--agents",
+            "steady",
+            "--max-tasks",
+            "3",
+            "--out",
+        ])
+        .arg(root.join("nights"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&run.stderr)
     );
+    assert!(
+        stdout.contains(&format!(
+            "continued cannot be prepared, so \"{broken}\" stays in the queue: "
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("2 done, 0 in progress"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(queue).unwrap(),
+        format!("- {broken}\n- waiting pin\n")
+    );
+}
+
+#[test]
+fn failed_preparation_restores_selected_pins_in_order() {
+    let (_tmp, root, config) = setup();
+    let [first, second] = ["first", "continued"].map(|name| unusable_task(&root, name));
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let original = format!("- {first}\n- {second}\n- waiting pin\n");
     std::fs::write(&queue, &original).unwrap();
     let run = sleepytoken(&root, &config)
         .args([
@@ -1510,6 +1761,69 @@ fn failed_preparation_restores_selected_pins_in_order() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains("could not prepare continued"), "{stderr}");
     assert_eq!(std::fs::read_to_string(queue).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_git_init_costs_the_checkpoints_and_not_the_night() {
+    let (_tmp, root, config) = setup();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_stop_script(&bin.join("git"), "#!/bin/sh\nexit 1\n");
+    let out_dir = root.join("nights");
+    let out = sleepytoken(&root, &config)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .args([
+            "run",
+            "tiny git test",
+            "--for",
+            "1m",
+            "--agents",
+            "steady",
+            "--max-tasks",
+            "1",
+            "--out",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("so this task has no checkpoints"),
+        "{stderr}"
+    );
+    let night = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let tasks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(night.join("tasks.json")).unwrap()).unwrap();
+    assert_eq!(tasks[0]["status"], "done", "{stdout}");
+}
+
+#[test]
+fn a_night_names_the_queue_it_cannot_read() {
+    let (_tmp, root, config) = setup();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let contents = b"- bad \xff\n";
+    std::fs::write(&queue, contents).unwrap();
+    let run = sleepytoken(&root, &config)
+        .args(["run", "--for", "1m", "--agents", "steady", "--out"])
+        .arg(root.join("nights"))
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("taking the pins") && stderr.contains("queue.md"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(queue).unwrap(), contents);
 }
 
 #[test]

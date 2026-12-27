@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 
 use crate::agents::{self, Agent, UsageKind};
@@ -44,6 +44,7 @@ pub struct AgentState {
     pub agent: Agent,
     pub usage: Usage,
     pub blocked_until: Option<DateTime<Local>>,
+    pub offline: bool,
     pub stop_until: Option<DateTime<Local>>,
     pub stop_next_check: Option<DateTime<Local>>,
     pub stop_note: Option<String>,
@@ -61,6 +62,14 @@ impl AgentState {
     pub(crate) fn record_run(&mut self, elapsed: chrono::Duration) {
         self.runs += 1;
         self.worked += elapsed;
+    }
+
+    fn go_offline(&mut self, retry_minutes: u64) -> String {
+        let now = Local::now();
+        let until = now + chrono::Duration::minutes(retry_minutes.min(5) as i64);
+        self.blocked_until = Some(until);
+        self.offline = true;
+        format!("offline · retrying at {}", clock(until, now))
     }
 }
 
@@ -368,6 +377,7 @@ fn pick_failure(outcome: &Outcome) -> String {
             None => format!("its stop condition \"{name}\" asked to stop"),
         },
         Outcome::Limit(_) => "it hit its usage limit".into(),
+        Outcome::Offline => "it could not reach the network".into(),
         Outcome::Ok => "it gave no list".into(),
     }
 }
@@ -487,6 +497,15 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
                 .join(", ")
         );
     }
+    let setup_problem =
+        |a: &Agent| agents::setup_problem(a, |key| std::env::var(key).ok(), &util::home());
+    let unready: Vec<String> = runnable
+        .iter()
+        .filter_map(|a| Some(format!("{}: {}", a.name, setup_problem(a)?)))
+        .collect();
+    if unready.len() == runnable.len() {
+        bail!("no agent is ready to work ({})", unready.join(", "));
+    }
     if let Some(start_at) = sched.start_at
         && start_at > now
     {
@@ -544,24 +563,26 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
         }
         let usage = usage::read(&agent);
         let hit = reserve_hit(&agent, &usage);
+        let problem = setup_problem(&agent);
         let mut state = AgentState {
             blocked_until: usage.blocked_until.filter(|u| *u > start),
+            offline: false,
             agent,
             usage,
             stop_until: None,
             stop_next_check: None,
-            stop_note: None,
+            stop_note: problem.map(str::to_string),
             runs: 0,
             limits: 0,
             failures_in_row: 0,
-            retired: hit.is_some(),
+            retired: hit.is_some() || problem.is_some(),
             morning_reserved: hit.is_some_and(|(_, _, weekly)| !weekly),
             weekly_reserved: hit.is_some_and(|(_, _, weekly)| weekly),
             worked: chrono::Duration::zero(),
         };
         let mut stop_event = None;
         if !opts.dry_run
-            && hit.is_none()
+            && !state.retired
             && let Some(condition) = state.agent.stop.clone()
         {
             match check_stop_before(&condition, sched.wake) {
@@ -619,7 +640,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             "agent",
             &state.agent.name,
             "",
-            &usage_line(&state.agent, &state.usage),
+            &problem.map_or_else(|| usage_line(&state.agent, &state.usage), ui::amber),
         );
         if let Some(hit) = reserve_hit(&state.agent, &state.usage) {
             log.emit("idle", &state.agent.name, "", &reserve_idle(hit));
@@ -720,7 +741,8 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     // it for the next night. Remember every pin taken, including one that
     // matches the prompt, so a stop before any work starts can put it back.
     let (queued, wait) =
-        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1)?;
+        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1)
+            .with_context(|| format!("taking the pins from {}", queue_path().display()))?;
     // The waiting pins are the last non-prompt ones (runs_first fills the
     // slots in order), so drop them by position: a pin queued twice keeps
     // the copy that fits.
@@ -735,6 +757,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
         }
     }
     pins.reverse();
+    let mut pin_of = std::collections::HashMap::new();
     for pin in &pins {
         if opts.prompt.as_deref().map(str::trim) == Some(pin.as_str()) {
             continue;
@@ -745,6 +768,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             &night,
             &task_list,
         );
+        pin_of.insert(t.slug.clone(), pin.clone());
         task_list.push(t);
     }
     if !wait.is_empty() {
@@ -809,6 +833,10 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
                         "",
                         &format!("back at {}", clock(until, Local::now())),
                     );
+                }
+                Err(Outcome::Offline) => {
+                    let msg = states[i].go_offline(sched.retry_minutes);
+                    log.emit("idle", &states[i].agent.name, "", &msg);
                 }
                 Err(other) => {
                     log.emit(
@@ -877,8 +905,17 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
         return Ok(());
     }
 
-    for t in &mut task_list {
-        if let Err(error) = tasks::prepare(t, &date) {
+    let (mut ready, mut skipped, mut left) = (Vec::new(), Vec::new(), task_list.len());
+    for mut t in task_list {
+        left -= 1;
+        if let Err(error) = tasks::prepare(&mut t, &date) {
+            let others = left > 0 || !ready.is_empty();
+            if let Some(pin) = pin_of.get(&t.slug).filter(|_| others) {
+                let msg = format!("cannot be prepared, so \"{pin}\" stays in the queue: {error:#}");
+                log.emit("fail", "", &t.slug, &msg);
+                skipped.push(pin.clone());
+                continue;
+            }
             if !pins.is_empty()
                 && let Err(restore) = tasks::restore_queue(&pins, &wait, &queued)
             {
@@ -897,6 +934,18 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             format!("· {} · {}", t.kind, util::cut(&t.why, 90))
         };
         log.emit("picked", "", &t.slug, &detail);
+        ready.push(t);
+    }
+    let task_list = ready;
+    if !skipped.is_empty() {
+        let back = [skipped.as_slice(), wait.as_slice()].concat();
+        if let Err(err) = tasks::restore_queue(&skipped, &wait, &back) {
+            ui::fail(&format!(
+                "could not put the pinned tasks back in {}: {err}\npin them again: {}",
+                queue_path().display(),
+                skipped.join(" | ")
+            ));
+        }
     }
     if task_list.is_empty() {
         report::write(&night, &task_list, &states, start, Local::now())?;
@@ -1287,13 +1336,20 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         if let Some(until) = blocked {
             if until > now {
                 if until >= sched.wake {
-                    lock().agents[i].retired = true;
+                    let mut s = lock();
+                    s.agents[i].retired = true;
+                    let what = if s.agents[i].offline {
+                        "retries"
+                    } else {
+                        "resets"
+                    };
+                    drop(s);
                     log.emit(
                         "idle",
                         me,
                         "",
                         &format!(
-                            "resets at {}, after your wake time, so it is done for tonight",
+                            "{what} at {}, after your wake time, so it is done for tonight",
                             clock(until, now)
                         ),
                     );
@@ -1302,8 +1358,20 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 sleep_until(until.min(sched.wake));
                 continue;
             }
-            lock().agents[i].blocked_until = None;
-            log.emit("back", me, "", "window reset, back to work");
+            let mut s = lock();
+            s.agents[i].blocked_until = None;
+            let offline = std::mem::take(&mut s.agents[i].offline);
+            drop(s);
+            log.emit(
+                "back",
+                me,
+                "",
+                if offline {
+                    "trying again after it was offline"
+                } else {
+                    "window reset, back to work"
+                },
+            );
         }
 
         let picked = {
@@ -1449,6 +1517,10 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                             "",
                             &format!("back at {}", clock(until, Local::now())),
                         );
+                    }
+                    Err(Outcome::Offline) => {
+                        let msg = s.agents[i].go_offline(sched.retry_minutes);
+                        log.emit("idle", me, "", &msg);
                     }
                     Err(Outcome::StopCondition {
                         name,
@@ -1689,6 +1761,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         let stop_reason = match &outcome {
             Outcome::Ok => None,
             Outcome::Limit(_) => Some("it hit its usage limit".to_string()),
+            Outcome::Offline => Some("it could not reach the network".to_string()),
             Outcome::Reserved if weekly_stop.is_some() => {
                 Some("it reached its weekly reserve".to_string())
             }
@@ -1761,6 +1834,16 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 );
             }
             Outcome::Ok => st.failures_in_row = 0,
+            Outcome::Offline => {
+                st.failures_in_row = 0;
+                let msg = st.go_offline(sched.retry_minutes);
+                log.emit(
+                    "idle",
+                    me,
+                    &task.slug,
+                    &format!("{msg} · {} goes back in the queue", task.slug),
+                );
+            }
             Outcome::Reserved => {
                 st.failures_in_row = 0;
                 st.retired = true;
@@ -1864,7 +1947,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         }
         let t = &mut s.tasks[idx];
         t.runs += 1;
-        if matches!(outcome, Outcome::StopCondition { .. }) {
+        if matches!(outcome, Outcome::StopCondition { .. } | Outcome::Offline) {
             t.stop_runs += 1;
         }
         t.last_agent = Some(me.to_owned());
@@ -1907,7 +1990,10 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     &format!("still running after {} min, stopped it", sched.run_minutes),
                 );
             }
-            Outcome::Limit(_) | Outcome::Reserved | Outcome::StopCondition { .. } => {}
+            Outcome::Limit(_)
+            | Outcome::Offline
+            | Outcome::Reserved
+            | Outcome::StopCondition { .. } => {}
         }
         if t.status != Status::Done && (t.failures >= 3 || t.runs - t.stop_runs >= 12) {
             t.status = Status::Failed;
