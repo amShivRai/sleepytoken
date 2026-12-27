@@ -19,10 +19,33 @@ pub fn expand(path: &str) -> PathBuf {
     if path == "~" {
         return home();
     }
-    match path.strip_prefix("~/") {
-        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
+    match under_tilde(path) {
+        Some(rest) => {
+            let relative = rest.trim_start_matches(std::path::is_separator);
+            if matches!(
+                Path::new(relative).components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) {
+                return PathBuf::from(path);
+            }
+            home().join(relative)
+        }
         None => PathBuf::from(path),
     }
+}
+
+/// What follows `~/` at the start of `path`, or `~\` on Windows, where `\` is a separator too, so
+/// `~\notes` is the home folder's `notes` there as `~/notes` is. On Unix a `\` is part of a file
+/// name, so `~\notes` stays a name.
+fn under_tilde(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix('~')?;
+    rest.strip_prefix('/')
+        .or_else(|| rest.strip_prefix('\\').filter(|_| cfg!(windows)))
+}
+
+/// Whether `expand` reads `path` from the home folder: `~` alone, or `~` and a separator.
+pub fn is_under_home(path: &str) -> bool {
+    path == "~" || under_tilde(path).is_some()
 }
 
 /// A relative folder made absolute against the current folder, so a path written down now still
@@ -778,6 +801,24 @@ mod tests {
         assert_eq!(tilde(&note), r"~/notes\draft.md");
         assert_eq!(expand(&tilde(&note)), note);
         assert_eq!(shell_path(&note), r"~/'notes\draft.md'");
+        assert_eq!(expand(r"~\notes"), PathBuf::from(r"~\notes"));
+        assert!(!is_under_home(r"~\notes"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tilde_and_a_backslash_is_the_home_folder_on_windows() {
+        let home = home();
+        for path in [r"~\D:\notes", r"~/D:notes"] {
+            assert_eq!(expand(path), PathBuf::from(path));
+        }
+        assert_eq!(expand(r"~\notes"), home.join("notes"));
+        assert_eq!(expand(r"~\notes\work"), home.join(r"notes\work"));
+        assert_eq!(expand(r"~\\notes"), home.join("notes"));
+        assert!(is_under_home(r"~\bin\stop.cmd"));
+        // A name that only starts with `~` is not the home folder.
+        assert_eq!(expand(r"~notes\x"), PathBuf::from(r"~notes\x"));
+        assert!(!is_under_home("~notes"));
     }
 
     #[test]
