@@ -850,7 +850,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
         // Stopped while choosing the work: nothing was prepared or started,
         // so put the pins back for the next night instead of losing them, in
         // their old order around the ones still waiting.
-        let restored = tasks::restore_queue(&queued);
+        let restored = tasks::restore_queue(&pins, &wait, &queued);
         let reported = report::write(&night, &[], &states, start, Local::now());
         let mut message = "you stopped the night before any work started".to_string();
         if let Err(err) = restored {
@@ -880,7 +880,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     for t in &mut task_list {
         if let Err(error) = tasks::prepare(t, &date) {
             if !pins.is_empty()
-                && let Err(restore) = tasks::restore_queue(&queued)
+                && let Err(restore) = tasks::restore_queue(&pins, &wait, &queued)
             {
                 bail!(
                     "could not prepare {}: {error:#}\ncould not restore {}: {restore}\npin them again: {}",

@@ -747,15 +747,28 @@ pub fn take_queue(
     let kept = keep(&items);
     if !items.is_empty() {
         let rest: String = kept.iter().map(|i| format!("- {i}\n")).collect();
-        std::fs::write(&path, rest)?;
+        replace_queue(&path, &rest)?;
     }
     Ok((items, kept))
 }
 
-/// Puts `items` back at the top of the queue, ahead of anything pinned since
-/// they were taken. A pin added again in the meantime is kept once, in its
-/// restored place. Leaves the file alone if it cannot be read.
-pub fn restore_queue(items: &[String]) -> std::io::Result<()> {
+// Call with the sibling lock held. A failed write must leave queue.md intact.
+fn replace_queue(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    next.write_all(contents.as_bytes())?;
+    next.as_file().sync_all()?;
+    next.persist(path)?;
+    Ok(())
+}
+
+/// Restore the pins taken by this run. A concurrent run may have consumed
+/// some or all of the waiting pins, so never blindly restore the snapshot.
+pub fn restore_queue(
+    items: &[String],
+    waiting: &[String],
+    original: &[String],
+) -> std::io::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -766,7 +779,22 @@ pub fn restore_queue(items: &[String]) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err),
     };
-    std::fs::write(&path, with_restored(&queued, items))
+    replace_queue(&path, &restored_queue(&queued, items, waiting, original))
+}
+
+fn restored_queue(
+    queued: &str,
+    items: &[String],
+    waiting: &[String],
+    original: &[String],
+) -> String {
+    // If the waiting prefix is still intact, preserve the original order,
+    // including a prompt in the middle and any duplicate pins.
+    let prefix: String = waiting.iter().map(|pin| format!("- {pin}\n")).collect();
+    match queued.strip_prefix(&prefix) {
+        Some(added) => with_restored(added, original),
+        None => with_restored(queued, items),
+    }
 }
 
 /// `queued` with `items` put back in front. A byte order mark at the start of `queued` is
@@ -876,6 +904,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn recovery_does_not_requeue_pins_taken_by_another_run() {
+        let original = ["first".to_string(), "waiting".to_string()];
+        let restore = |now: &str| restored_queue(now, &original[..1], &original[1..], &original);
+        assert_eq!(restore(""), "- first\n");
+        assert_eq!(restore("- edited\n"), "- first\n- edited\n");
+        assert_eq!(restore("- waiting\n- new\n"), "- first\n- waiting\n- new\n");
+        assert_eq!(
+            restored_queue("- first\n", &original[1..], &original[..1], &original),
+            "- first\n- waiting\n"
+        );
+    }
+
+    #[test]
+    fn queue_replacement_leaves_the_previous_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.md");
+        let previous = dir.path().join("previous");
+        std::fs::write(&path, "- old\n").unwrap();
+        std::fs::hard_link(&path, &previous).unwrap();
+        replace_queue(&path, "- new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(previous).unwrap(), "- old\n");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "- new\n");
+    }
 
     #[test]
     fn queue_writers_exclude_each_other_across_replacement() {
