@@ -730,6 +730,14 @@ pub fn queue_items(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Treat a missing queue as empty. Other errors must stop the writer.
+pub(crate) fn read_queue(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
 /// Takes the pinned tasks off the queue, all but the ones `keep` picks from
 /// them, which stay queued in their order. Returns every pin read and the
 /// ones kept. The queue is written once, so a failed write leaves it whole.
@@ -738,11 +746,7 @@ pub fn take_queue(
 ) -> std::io::Result<(Vec<String>, Vec<String>)> {
     let path = queue_path();
     let _guard = lock_queue(&path)?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    let text = read_queue(&path)?;
     let items = queue_items(&text);
     let kept = keep(&items);
     if !items.is_empty() {
@@ -774,11 +778,7 @@ pub fn restore_queue(
     }
     let path = queue_path();
     let _guard = lock_queue(&path)?;
-    let queued = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err),
-    };
+    let queued = read_queue(&path)?;
     replace_queue(&path, &restored_queue(&queued, items, waiting, original))
 }
 

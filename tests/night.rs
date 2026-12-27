@@ -1511,3 +1511,23 @@ fn failed_preparation_restores_selected_pins_in_order() {
     assert!(stderr.contains("could not prepare continued"), "{stderr}");
     assert_eq!(std::fs::read_to_string(queue).unwrap(), original);
 }
+
+#[test]
+fn pin_reports_an_unreadable_queue_without_appending() {
+    let (_tmp, root, config) = setup();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let contents = b"- bad \xff\n";
+    std::fs::write(&queue, contents).unwrap();
+    let result = sleepytoken(&root, &config)
+        .args(["pin", "fix login"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("reading") && error.contains("queue.md"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(queue).unwrap(), contents);
+}
