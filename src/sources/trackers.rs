@@ -20,8 +20,41 @@ fn parse_time(v: Option<&Value>) -> DateTime<Local> {
         .unwrap_or_else(Local::now)
 }
 
-pub fn github(repos: &[PathBuf]) -> Option<Vec<Item>> {
-    util::which("gh")?;
+/// The most `gh search` gives.
+const GITHUB_LIMIT: usize = 1000;
+
+/// `gh` fetches 100 issues a request, so a full search is ten requests.
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn search_args(flag: &str) -> Vec<String> {
+    [
+        "search",
+        "issues",
+        flag,
+        "--state=open",
+        &format!("--limit={GITHUB_LIMIT}"),
+        "--json=title,url,repository,body,updatedAt",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// The open issues assigned to or opened by you. `problem` is told what kept some from being
+/// read, so a failed search does not read as no issues.
+pub fn github(repos: &[PathBuf], problem: impl FnMut(String)) -> Option<Vec<Item>> {
+    // Run the file that was found: a bare `gh` would not start a `gh.cmd` on Windows.
+    let gh = util::which("gh")?;
+    let search =
+        |flag: &str| util::run_search(Command::new(&gh).args(search_args(flag)), GITHUB_TIMEOUT);
+    Some(github_from(repos, search, problem))
+}
+
+/// [`github`], with the output of `gh` for each of its two searches given by `search`.
+fn github_from(
+    repos: &[PathBuf],
+    mut search: impl FnMut(&str) -> Option<util::Output>,
+    mut problem: impl FnMut(String),
+) -> Vec<Item> {
     // Each clone's remotes are read once, however many issues ask.
     let remotes = std::cell::RefCell::new(std::collections::HashMap::<PathBuf, Vec<String>>::new());
     let remotes_of = |r: &Path| -> Vec<String> {
@@ -34,25 +67,24 @@ pub fn github(repos: &[PathBuf]) -> Option<Vec<Item>> {
     let mut items = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (flag, weight) in [("--assignee=@me", 2.0), ("--author=@me", 1.5)] {
-        let Some(out) = util::run_capture(
-            Command::new("gh").args([
-                "search",
-                "issues",
-                flag,
-                "--state=open",
-                "--limit=40",
-                "--json=title,url,repository,body,updatedAt",
-            ]),
-            Duration::from_secs(30),
-        ) else {
+        let rows = search(flag).filter(|out| out.ok).and_then(|out| {
+            match serde_json::from_str::<Value>(&out.stdout) {
+                Ok(Value::Array(rows)) => Some(rows),
+                _ => None,
+            }
+        });
+        let Some(rows) = rows else {
+            problem(format!(
+                "`gh search issues {flag}` failed or took over {} s, so those issues are missing",
+                GITHUB_TIMEOUT.as_secs()
+            ));
             continue;
         };
-        if !out.ok {
-            continue;
+        if rows.len() >= GITHUB_LIMIT {
+            problem(format!(
+                "`gh search issues {flag}` stops at {GITHUB_LIMIT} issues, so some may be missing"
+            ));
         }
-        let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&out.stdout) else {
-            continue;
-        };
         for row in rows {
             let url = row
                 .get("url")
@@ -84,7 +116,81 @@ pub fn github(repos: &[PathBuf]) -> Option<Vec<Item>> {
             });
         }
     }
-    Some(items)
+    items
+}
+
+fn github_host() -> String {
+    std::env::var("GH_HOST")
+        .ok()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".into())
+}
+
+/// The repository and number of a `skip_issues` entry, written `owner/repo#12` or as the
+/// issue's URL.
+fn target_on<'a>(entry: &'a str, active_host: &str) -> Option<(&'a str, u64)> {
+    let entry = entry.trim();
+    let url = entry.split_once("://").and_then(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            .then_some(rest)
+    });
+    let (repo, number) = match url {
+        Some(url) => {
+            let (host, path) = url.split_once('/')?;
+            if !host.eq_ignore_ascii_case(active_host)
+                && !(active_host.eq_ignore_ascii_case("github.com")
+                    && host.eq_ignore_ascii_case("www.github.com"))
+            {
+                return None;
+            }
+            // A link copied from the browser may point at one comment.
+            let path = path.split(['#', '?']).next()?.trim_end_matches('/');
+            path.rsplit_once("/issues/")?
+        }
+        None => entry.split_once('#')?,
+    };
+    let (owner, name) = repo.split_once('/')?;
+    let part = |p: &str| {
+        !matches!(p, "" | "." | "..")
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    let digits = number.bytes().all(|b| b.is_ascii_digit());
+    let number = number.parse().ok().filter(|n| digits && *n > 0)?;
+    (part(owner) && part(name)).then_some((repo, number))
+}
+
+/// Whether the issue at `url` is listed in `sources.skip_issues`.
+pub fn skipped(url: &str, skip: &[String]) -> bool {
+    skipped_on(url, skip, &github_host())
+}
+
+fn skipped_on(url: &str, skip: &[String], host: &str) -> bool {
+    let Some((candidate, id)) = target_on(url, host) else {
+        return false;
+    };
+    skip.iter()
+        .filter_map(|entry| target_on(entry, host))
+        .any(|(repo, number)| id == number && candidate.eq_ignore_ascii_case(repo))
+}
+
+/// What `config` and a run say about the `skip_issues` entries that skip nothing.
+pub fn skip_problem(skip: &[String]) -> Option<String> {
+    skip_problem_on(skip, &github_host())
+}
+
+fn skip_problem_on(skip: &[String], host: &str) -> Option<String> {
+    let bad: Vec<String> = skip
+        .iter()
+        .filter(|entry| target_on(entry, host).is_none())
+        .map(|entry| format!("{entry:?}"))
+        .collect();
+    (!bad.is_empty()).then(|| {
+        format!(
+            "skip_issues ignores {}: write owner/repo#12 or the issue's URL",
+            bad.join(", ")
+        )
+    })
 }
 
 /// The local clone an issue of `name_with_owner` (like `foo/api`) belongs to.
@@ -648,6 +754,159 @@ mod tests {
             "{urls:?}"
         );
         assert!(super::remote_urls(tmp.path()).is_empty());
+    }
+
+    fn rows(n: usize) -> Option<crate::util::Output> {
+        let rows: Vec<String> = (1..=n)
+            .map(|i| {
+                format!(
+                    r#"{{"url":"https://github.com/me/app/issues/{i}","title":"t{i}","body":"","repository":{{"name":"app","nameWithOwner":"me/app"}}}}"#
+                )
+            })
+            .collect();
+        Some(crate::util::Output {
+            ok: true,
+            stdout: format!("[{}]", rows.join(",")),
+        })
+    }
+
+    /// The items and problems when the assignee search answers `first` and the author search
+    /// `second`.
+    fn searched(
+        first: Option<crate::util::Output>,
+        second: Option<crate::util::Output>,
+    ) -> (usize, Vec<String>) {
+        let mut answers = vec![second, first];
+        let mut problems = Vec::new();
+        let items = super::github_from(&[], |_| answers.pop().unwrap(), |p| problems.push(p));
+        (items.len(), problems)
+    }
+
+    #[test]
+    fn a_failed_issue_search_is_reported() {
+        let failed = || {
+            Some(crate::util::Output {
+                ok: false,
+                stdout: String::new(),
+            })
+        };
+        let garbled = || {
+            Some(crate::util::Output {
+                ok: true,
+                stdout: "not json".into(),
+            })
+        };
+        for bad in [None, failed(), garbled()] {
+            let (items, problems) = searched(bad, rows(2));
+            assert_eq!(items, 2);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("--assignee=@me"), "{problems:?}");
+        }
+        // The second search failing keeps what the first found.
+        let (items, problems) = searched(rows(2), None);
+        assert_eq!(items, 2);
+        assert!(problems[0].contains("--author=@me"), "{problems:?}");
+        let (items, problems) = searched(rows(0), rows(0));
+        assert!(items == 0 && problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn issue_search_asks_for_all_gh_gives_and_says_when_it_is_full() {
+        assert!(super::search_args("--author=@me").contains(&"--limit=1000".to_string()));
+        let (_, problems) = searched(rows(999), rows(999));
+        assert!(problems.is_empty(), "{problems:?}");
+        let (items, problems) = searched(rows(1000), rows(1000));
+        assert_eq!(items, 1000);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+    }
+
+    #[test]
+    fn skip_list_takes_owner_repo_number_and_issue_urls() {
+        let skipped = |url: &str, skip: &[String]| super::skipped_on(url, skip, "github.com");
+        for entry in [
+            "Me/app#12",
+            "HTTPS://WWW.GITHUB.COM/me/app/issues/12",
+            " me/app#12 ",
+            "https://github.com/Me/app/issues/12",
+            " https://github.com/me/app/issues/12/ ",
+            "http://www.github.com/me/app/issues/12#issuecomment-4",
+            "https://github.com/me/app/issues/12?x=1",
+        ] {
+            let skip = [entry.to_string()];
+            assert!(skipped(
+                "https://GitHub.com/Me/app/issues/12/?ref=a#details",
+                &skip
+            ));
+            assert!(
+                skipped("https://github.com/me/app/issues/12", &skip),
+                "{entry}"
+            );
+            assert!(
+                !skipped("https://github.com/me/app/issues/1", &skip),
+                "{entry}"
+            );
+            assert!(
+                !skipped("https://github.com/me/other/issues/12", &skip),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_issue_urls_only_match_the_active_github_host() {
+        let host = "git.example.org";
+        let issue = "https://Git.Example.org/me/app/issues/4";
+        let skip = [issue.to_string()];
+        assert!(super::skipped_on(issue, &skip, host));
+        assert_eq!(super::skip_problem_on(&skip, host), None);
+        assert!(!super::skipped_on(issue, &skip, "github.com"));
+        assert!(super::skip_problem_on(&skip, "github.com").is_some());
+        assert_eq!(
+            super::target_on(issue, host),
+            super::target_on("me/app#4", host)
+        );
+        assert_eq!(super::target_on(issue, host), Some(("me/app", 4)));
+        assert_eq!(super::target_on(issue, "github.com"), None);
+        assert_eq!(
+            super::target_on("https://github.com/me/app/issues/4", host),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_skip_entries_are_reported() {
+        let skip_problem = |skip: &[String]| super::skip_problem_on(skip, "github.com");
+        let good = [
+            "me/app#12",
+            "A-b/c.d_e#3",
+            "https://github.com/me/app/issues/12",
+        ]
+        .map(String::from);
+        assert_eq!(skip_problem(&good), None);
+        assert_eq!(skip_problem(&[]), None);
+        for bad in [
+            "",
+            "  ",
+            "#12",
+            "me/app",
+            "app#12",
+            "me/app#",
+            "me/app#0",
+            "me/app#+1",
+            "me/app#12a",
+            "me/app/x#12",
+            "me/a pp#12",
+            "me/app\0#12",
+            "me/..#12",
+            "https://github.com/me/app",
+            "https://github.com/me/app/pull/12",
+            "https://gitlab.com/me/app/issues/12",
+        ] {
+            let problem = skip_problem(&[bad.to_string(), "me/app#1".to_string()]);
+            let problem = problem.unwrap_or_else(|| panic!("{bad:?} was not reported"));
+            assert!(problem.contains(&format!("{bad:?}")), "{problem}");
+            assert!(!problem.contains("me/app#1\""), "{problem}");
+        }
     }
 
     #[test]

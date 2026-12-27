@@ -437,6 +437,10 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             );
         }
     }
+    // Said before --at waits, while someone is still there to fix it.
+    if let Some(problem) = sources::trackers::skip_problem(&cfg.sources.skip_issues) {
+        ui::step(&ui::amber(&problem));
+    }
     let mut awake: Option<Awake> = None;
     let now = Local::now();
     let sched = &opts.schedule;
@@ -716,7 +720,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     // it for the next night. Remember every pin taken, including one that
     // matches the prompt, so a stop before any work starts can put it back.
     let (queued, wait) =
-        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1);
+        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1)?;
     // The waiting pins are the last non-prompt ones (runs_first fills the
     // slots in order), so drop them by position: a pin queued twice keeps
     // the copy that fits.
@@ -846,7 +850,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
         // Stopped while choosing the work: nothing was prepared or started,
         // so put the pins back for the next night instead of losing them, in
         // their old order around the ones still waiting.
-        let restored = tasks::restore_queue(&queued);
+        let restored = tasks::restore_queue(&pins, &wait, &queued);
         let reported = report::write(&night, &[], &states, start, Local::now());
         let mut message = "you stopped the night before any work started".to_string();
         if let Err(err) = restored {
@@ -874,7 +878,19 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     }
 
     for t in &mut task_list {
-        tasks::prepare(t, &date)?;
+        if let Err(error) = tasks::prepare(t, &date) {
+            if !pins.is_empty()
+                && let Err(restore) = tasks::restore_queue(&pins, &wait, &queued)
+            {
+                bail!(
+                    "could not prepare {}: {error:#}\ncould not restore {}: {restore}\npin them again: {}",
+                    t.slug,
+                    queue_path().display(),
+                    pins.join(" | ")
+                );
+            }
+            return Err(error.context(format!("could not prepare {}", t.slug)));
+        }
         let detail = if t.kind == "fix" {
             format!("· fix on branch {}", t.branch.as_deref().unwrap_or("?"))
         } else {

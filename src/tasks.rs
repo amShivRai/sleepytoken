@@ -374,6 +374,52 @@ fn adopt_root_state(task: &Task) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The files aider writes at the top of the folder it runs in: its chat and input history and its
+/// tags cache. Only these, at the top: a `.aider` name the agent writes elsewhere is its work.
+const AIDER_FILES: [&str; 3] = [
+    ".aider.chat.history.md",
+    ".aider.input.history",
+    ".aider.tags.cache.v*",
+];
+
+/// Adds sleepytoken's folder and aider's files to a repository's `.git/info/exclude`, each once,
+/// after the rules already there.
+fn add_excludes(info: &Path, build: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(info.parent().unwrap_or(Path::new(".")))?;
+    let before = match std::fs::read_to_string(info) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    let mut added = String::new();
+    for line in std::iter::once(".sleepytoken/".to_string())
+        .chain(AIDER_FILES.iter().map(|name| format!("/{name}")))
+        .chain(
+            ["node_modules/", "/target/", ".venv/", "__pycache__/"]
+                .into_iter()
+                .filter(|_| build)
+                .map(String::from),
+        )
+    {
+        if !before.lines().any(|l| l == line) {
+            if added.is_empty() && !before.is_empty() && !before.ends_with('\n') {
+                added.push('\n');
+            }
+            added.push_str(&line);
+            added.push('\n');
+        }
+    }
+    if !added.is_empty() {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(info)?
+            .write_all(added.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
     // A continued fix is already in its worktree, on its branch.
     let continued_fix = task.kind == "fix" && task.branch.is_some();
@@ -411,26 +457,14 @@ pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
     if !task_file.is_file() {
         std::fs::write(&task_file, task_md(task))?;
     }
-    if task.branch.is_some() {
-        let exclude = task.dir.join(".git");
-        if exclude.is_file() {
-            let info = git_dir(&task.dir).map(|g| g.join("info/exclude"));
-            if let Some(info) = info {
-                drop(std::fs::create_dir_all(
-                    info.parent().unwrap_or(Path::new(".")),
-                ));
-                let mut text = std::fs::read_to_string(&info).unwrap_or_default();
-                if !text.lines().any(|l| l == ".sleepytoken/") {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(".sleepytoken/\n");
-                }
-                if let Err(err) = std::fs::write(&info, text) {
-                    crate::ui::fail(&format!("failed to update {}: {err}", info.display()));
-                }
-            }
-        }
+    if task.branch.is_some() && task.dir.join(".git").is_file() {
+        let git = git_dir(&task.dir).ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not find the Git directory for {}",
+                task.dir.display()
+            )
+        })?;
+        add_excludes(&git.join("info/exclude"), false)?;
     }
     if task.branch.is_none() && !task.dir.join(".git").exists() && util::which("git").is_some() {
         let ok = util::run_capture(
@@ -441,19 +475,15 @@ pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
             Duration::from_secs(20),
         )
         .is_some_and(|o| o.ok);
-        // Dependency and build folders are left out of the checkpoints: an agent that installs
-        // packages before it writes a .gitignore would otherwise commit them, and a `git add`
-        // that long is killed at its time limit with its index.lock left behind.
-        if ok
-            && let Err(err) = std::fs::write(
-                task.dir.join(".git/info/exclude"),
-                // `target/` only at the top, since a nested `src/target/` can be source; the
-                // others are generated wherever they are.
-                ".sleepytoken/\nnode_modules/\n/target/\n.venv/\n__pycache__/\n",
-            )
-        {
-            crate::ui::fail(&format!("failed to write .git/info/exclude: {err}"));
+        if !ok {
+            anyhow::bail!(
+                "could not initialize the build repository in {}",
+                task.dir.display()
+            );
         }
+    }
+    if task.branch.is_none() && task.dir.join(".git").is_dir() {
+        add_excludes(&task.dir.join(".git/info/exclude"), true)?;
     }
     Ok(())
 }
@@ -524,6 +554,14 @@ pub fn checkpoint(dir: &Path, message: &str) -> Checkpoint {
         return Checkpoint::Failed;
     };
     if !add.ok {
+        return Checkpoint::Failed;
+    }
+    // Aider's files are taken back out even where the repository's own `.gitignore` lets them in,
+    // which outranks `.git/info/exclude`. Resetting them to HEAD keeps any the repository tracks.
+    let mut reset = vec!["reset".to_string(), "-q".into(), "--".into()];
+    reset.extend(AIDER_FILES.iter().map(|name| format!(":(top){name}")));
+    let reset: Vec<&str> = reset.iter().map(String::as_str).collect();
+    if !git(dir, &reset).is_some_and(|o| o.ok) {
         return Checkpoint::Failed;
     }
     let Some(diff) = git(dir, &["diff", "--cached", "--shortstat"]) else {
@@ -664,6 +702,22 @@ pub fn queue_path() -> PathBuf {
     util::state_dir().join("queue.md")
 }
 
+// Every queue writer must hold this guard from the first read through the final write.
+// Lock a stable sibling so replacing queue.md cannot invalidate the lock.
+pub(crate) fn lock_queue(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// The tasks pinned in `text`: `- ` lines with something after the prefix. A byte order mark,
 /// which some Windows editors put at the start of a file, does not hide the first pin.
 pub fn queue_items(text: &str) -> Vec<String> {
@@ -676,50 +730,100 @@ pub fn queue_items(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Treat a missing queue as empty. Other errors must stop the writer.
+pub(crate) fn read_queue(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
 /// Takes the pinned tasks off the queue, all but the ones `keep` picks from
 /// them, which stay queued in their order. Returns every pin read and the
 /// ones kept. The queue is written once, so a failed write leaves it whole.
-pub fn take_queue(keep: impl FnOnce(&[String]) -> Vec<String>) -> (Vec<String>, Vec<String>) {
+pub fn take_queue(
+    keep: impl FnOnce(&[String]) -> Vec<String>,
+) -> std::io::Result<(Vec<String>, Vec<String>)> {
     let path = queue_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _guard = lock_queue(&path)?;
+    let text = read_queue(&path)?;
     let items = queue_items(&text);
     let kept = keep(&items);
     if !items.is_empty() {
         let rest: String = kept.iter().map(|i| format!("- {i}\n")).collect();
-        if let Err(err) = std::fs::write(&path, rest) {
-            crate::ui::fail(&format!("failed to clear {}: {err}", path.display()));
-        }
+        replace_queue(&path, &rest)?;
     }
-    (items, kept)
+    Ok((items, kept))
 }
 
-/// Puts `items` back at the top of the queue, ahead of anything pinned since
-/// they were taken. A pin added again in the meantime is kept once, in its
-/// restored place. Leaves the file alone if it cannot be read.
-pub fn restore_queue(items: &[String]) -> std::io::Result<()> {
+// Call with the sibling lock held. A failed write must leave queue.md intact.
+fn replace_queue(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    next.write_all(contents.as_bytes())?;
+    next.as_file().sync_all()?;
+    next.persist(path)?;
+    Ok(())
+}
+
+/// Restore the pins taken by this run. A concurrent run may have consumed
+/// some or all of the waiting pins, so never blindly restore the snapshot.
+pub fn restore_queue(
+    items: &[String],
+    waiting: &[String],
+    original: &[String],
+) -> std::io::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
     let path = queue_path();
-    let queued = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err),
-    };
-    std::fs::write(&path, with_restored(&queued, items))
+    let _guard = lock_queue(&path)?;
+    let queued = read_queue(&path)?;
+    replace_queue(&path, &restored_queue(&queued, items, waiting, original))
+}
+
+fn restored_queue(
+    queued: &str,
+    items: &[String],
+    waiting: &[String],
+    original: &[String],
+) -> String {
+    // If the waiting prefix is still intact, preserve the original order,
+    // including a prompt in the middle and any duplicate pins.
+    let prefix: String = waiting.iter().map(|pin| format!("- {pin}\n")).collect();
+    match queued.strip_prefix(&prefix) {
+        Some(added) => with_restored(added, original, &[]),
+        None => with_restored(queued, items, waiting),
+    }
 }
 
 /// `queued` with `items` put back in front. A byte order mark at the start of `queued` is
 /// dropped: below the restored pins it would no longer be at the start, and `queue_items`
 /// would then miss the pin on its line.
-fn with_restored(queued: &str, items: &[String]) -> String {
+fn with_restored(queued: &str, items: &[String], waiting: &[String]) -> String {
+    // A hand-edited queue may contain repeated work. Reserve one copy per
+    // waiting occurrence before folding newly added pins into restored ones.
+    let mut remaining = std::collections::HashMap::new();
+    for item in waiting {
+        *remaining
+            .entry(crate::same_pin_text(item))
+            .or_insert(0usize) += 1;
+    }
+    let restored: std::collections::HashSet<_> =
+        items.iter().map(|s| crate::same_pin_text(s)).collect();
     let queued = queued.strip_prefix('\u{feff}').unwrap_or(queued);
     let mut text: String = items.iter().map(|i| format!("- {i}\n")).collect();
     for line in queued.split_inclusive('\n') {
         let item = line.trim().strip_prefix("- ").map(str::trim);
-        if !item.is_some_and(|item| items.iter().any(|restored| restored == item)) {
-            text.push_str(line);
+        if let Some(item) = item {
+            let key = crate::same_pin_text(item);
+            match remaining.get_mut(&key) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ if restored.contains(&key) => continue,
+                _ => {}
+            }
         }
+        text.push_str(line);
     }
     text
 }
@@ -778,6 +882,15 @@ fn task_md(task: &Task) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn exclude_read_errors_never_replace_the_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("exclude");
+        std::fs::write(&path, [0xff, 0x0a]).unwrap();
+        assert!(super::add_excludes(&path, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0x0a]);
+    }
+
+    #[test]
     fn a_pin_for_a_repository_is_a_fix_in_it() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir(repo.path().join(".git")).unwrap();
@@ -809,6 +922,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_does_not_requeue_pins_taken_by_another_run() {
+        let original = ["first".to_string(), "waiting".to_string()];
+        let restore = |now: &str| restored_queue(now, &original[..1], &original[1..], &original);
+        assert_eq!(restore(""), "- first\n");
+        assert_eq!(restore("- edited\n"), "- first\n- edited\n");
+        assert_eq!(restore("- waiting\n- new\n"), "- first\n- waiting\n- new\n");
+        assert_eq!(
+            restored_queue("- first\n", &original[1..], &original[..1], &original),
+            "- first\n- waiting\n"
+        );
+    }
+
+    #[test]
+    fn recovery_preserves_waiting_duplicates_and_folds_equivalent_new_pins() {
+        let original = ["A".to_string(), "B".to_string(), "A".to_string()];
+        let now = "- A\n- a\n- later\n";
+        assert_eq!(
+            restored_queue(now, &original[..1], &original[1..], &original),
+            "- A\n- A\n- later\n"
+        );
+        let pins = ["fix login".to_string(), "continue /tmp/work".to_string()];
+        assert_eq!(
+            restored_queue(
+                "- FIX  LOGIN\n- continue /tmp/work/\n- Continue /tmp/work\n",
+                &pins,
+                &[],
+                &pins
+            ),
+            "- fix login\n- continue /tmp/work\n- Continue /tmp/work\n"
+        );
+    }
+
+    #[test]
+    fn queue_replacement_leaves_the_previous_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.md");
+        let previous = dir.path().join("previous");
+        std::fs::write(&path, "- old\n").unwrap();
+        std::fs::hard_link(&path, &previous).unwrap();
+        replace_queue(&path, "- new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(previous).unwrap(), "- old\n");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "- new\n");
+    }
+
+    #[test]
+    fn queue_writers_exclude_each_other_across_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/queue.md");
+        let guard = lock_queue(&path).unwrap();
+        std::fs::write(&path, "- first").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        guard.unlock().unwrap();
+        other.try_lock().unwrap();
+    }
+
+    #[test]
     fn queue_items_skip_blank_bullets() {
         let text = "- \n-\n- one\n  - two  \nnote\n-   \n";
         assert_eq!(queue_items(text), vec!["one", "two"]);
@@ -826,14 +1004,14 @@ mod tests {
     #[test]
     fn restoring_pins_above_a_byte_order_mark_keeps_the_pin_on_its_line() {
         let queued = "\u{feff}- a pin saved during the run\n";
-        let text = with_restored(queued, &["an older pin".to_string()]);
+        let text = with_restored(queued, &["an older pin".to_string()], &[]);
         assert_eq!(
             queue_items(&text),
             vec!["an older pin", "a pin saved during the run"]
         );
         assert!(!text.contains('\u{feff}'));
 
-        let same = with_restored(queued, &["a pin saved during the run".to_string()]);
+        let same = with_restored(queued, &["a pin saved during the run".to_string()], &[]);
         assert_eq!(queue_items(&same), vec!["a pin saved during the run"]);
     }
 
@@ -1219,6 +1397,119 @@ mod tests {
             t2.branch.as_deref(),
             Some("sleepytoken/2026-12-09-fix-bug-2")
         );
+    }
+
+    #[test]
+    fn aider_files_stay_out_of_checkpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q"]).is_some_and(|o| o.ok));
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        assert!(git(&repo, &["add", "-A"]).is_some_and(|o| o.ok));
+        assert!(git(&repo, &["commit", "-q", "-m", "init"]).is_some_and(|o| o.ok));
+
+        let night = tmp.path().join("2026-12-09");
+        let mut fix = pinned("Fix bug", "", &night, &[]);
+        fix.kind = "fix".into();
+        fix.repo = Some(repo.clone());
+        prepare(&mut fix, "2026-12-09").unwrap();
+        assert!(fix.branch.is_some());
+        let mut build = pinned("Build a thing", "", &night, &[]);
+        prepare(&mut build, "2026-12-09").unwrap();
+        assert!(
+            build.dir.join(".git").is_dir(),
+            "build preparation did not create a Git repository"
+        );
+        for dir in [&fix.dir, &build.dir] {
+            write_aider_files(dir);
+            std::fs::write(dir.join("made.txt"), "made\n").unwrap();
+            assert!(matches!(checkpoint(dir, "run 1"), Checkpoint::Saved(_)));
+            let files = committed(dir);
+            assert!(files.contains("made.txt"), "{files}");
+            // A `.aider` name below the top is the agent's own work.
+            assert!(files.contains("docs/.aider-notes.md"), "{files}");
+            assert!(!files.contains(".aider.chat"), "{files}");
+            assert!(!files.contains(".aider.input"), "{files}");
+            assert!(!files.contains(".aider.tags"), "{files}");
+        }
+        // Preparing another fix does not add the lines twice.
+        let mut again = pinned("Fix other", "", &night, &[]);
+        again.kind = "fix".into();
+        again.repo = Some(repo.clone());
+        prepare(&mut again, "2026-12-09").unwrap();
+        let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        for line in [
+            ".sleepytoken/",
+            "/.aider.chat.history.md",
+            "/.aider.tags.cache.v*",
+        ] {
+            assert_eq!(exclude.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+    }
+
+    fn write_aider_files(dir: &Path) {
+        std::fs::write(dir.join(".aider.chat.history.md"), "# aider chat\n").unwrap();
+        std::fs::write(dir.join(".aider.input.history"), "> fix it\n").unwrap();
+        std::fs::create_dir_all(dir.join(".aider.tags.cache.v4")).unwrap();
+        std::fs::write(dir.join(".aider.tags.cache.v4/cache.db"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/.aider-notes.md"), "notes\n").unwrap();
+    }
+
+    fn committed(dir: &Path) -> String {
+        git(dir, &["show", "--name-only", "--format=", "HEAD"])
+            .unwrap()
+            .stdout
+    }
+
+    #[test]
+    fn aider_files_stay_out_when_the_repository_gitignore_lets_them_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q"]).is_some_and(|o| o.ok));
+        std::fs::write(repo.join(".gitignore"), "!.aider*\n").unwrap();
+        assert!(git(&repo, &["add", "-A"]).is_some_and(|o| o.ok));
+        assert!(git(&repo, &["commit", "-q", "-m", "init"]).is_some_and(|o| o.ok));
+
+        let night = tmp.path().join("2026-12-09");
+        let mut fix = pinned("Fix bug", "", &night, &[]);
+        fix.kind = "fix".into();
+        fix.repo = Some(repo.clone());
+        prepare(&mut fix, "2026-12-09").unwrap();
+        write_aider_files(&fix.dir);
+        std::fs::write(fix.dir.join("made.txt"), "made\n").unwrap();
+        assert!(matches!(
+            checkpoint(&fix.dir, "run 1"),
+            Checkpoint::Saved(_)
+        ));
+        let files = committed(&fix.dir);
+        assert!(files.contains("made.txt"), "{files}");
+        assert!(!files.contains(".aider.chat"), "{files}");
+        assert!(!files.contains(".aider.tags"), "{files}");
+        let gitignore = std::fs::read_to_string(fix.dir.join(".gitignore")).unwrap();
+        assert_eq!(gitignore.trim_end(), "!.aider*");
+    }
+
+    #[test]
+    fn continuing_an_older_build_adds_the_aider_lines_and_keeps_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let night = tmp.path().join("2026-12-09");
+        let mut build = pinned("Build a thing", "", &night, &[]);
+        prepare(&mut build, "2026-12-09").unwrap();
+        let info = build.dir.join(".git/info/exclude");
+        // The rules a build folder got before aider's lines were added.
+        let old = ".sleepytoken/\nnode_modules/\n/target/\n.venv/\n__pycache__/\n";
+        std::fs::write(&info, old).unwrap();
+        prepare(&mut build, "2026-12-10").unwrap();
+        let exclude = std::fs::read_to_string(&info).unwrap();
+        assert!(exclude.starts_with(old), "{exclude}");
+        assert!(
+            exclude.lines().any(|l| l == "/.aider.chat.history.md"),
+            "{exclude}"
+        );
+        assert_eq!(exclude.lines().filter(|l| *l == ".sleepytoken/").count(), 1);
     }
 
     #[test]

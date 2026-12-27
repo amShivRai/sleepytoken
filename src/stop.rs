@@ -37,7 +37,7 @@ impl Stop {
 }
 
 fn expand(part: &str) -> String {
-    if part == "~" || part.starts_with("~/") {
+    if util::is_under_home(part) {
         util::expand(part).to_string_lossy().into_owned()
     } else {
         part.to_string()

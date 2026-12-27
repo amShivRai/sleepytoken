@@ -125,10 +125,20 @@ pub fn collect(cfg: &Config, agents: &[Agent]) -> (Vec<Item>, Vec<SourceReport>)
             add("aider history", found, count(n, "repo", "repos"));
         }
     }
-    if cfg.source_on("github")
-        && let Some(found) = trackers::github(&repo_list)
-    {
-        add("GitHub issues", found, "assigned or opened by you".into());
+    if cfg.source_on("github") {
+        let mut problems = Vec::new();
+        if let Some(mut found) = trackers::github(&repo_list, |p| problems.push(p)) {
+            found.retain(|item| !trackers::skipped(&item.location, &cfg.sources.skip_issues));
+            let mut note = "assigned or opened by you".to_string();
+            // A night prints no source notes, so the problems are printed here.
+            for problem in &problems {
+                crate::ui::fail(&format!("GitHub issues: {problem}"));
+            }
+            if !problems.is_empty() {
+                note.push_str(" · incomplete");
+            }
+            add("GitHub issues", found, note);
+        }
     }
     if cfg.source_on("notion")
         && let Some(found) = trackers::notion()
@@ -1293,7 +1303,10 @@ fn ideas_in_lines(
             None if short_task => text.push_str(&without_task_signs(line)),
             // A list item is its text, as a box is: not the `- ` before it, nor a status box of
             // Obsidian's other kinds, like `[/]` (in progress) or `[>]` (moved on).
-            None => text.push_str(item.map_or(line, without_status_box)),
+            // `**TODO:** …` is its text without the bold around the label.
+            None => text.push_str(&ideas::without_label_emphasis(
+                item.map_or(line, without_status_box),
+            )),
         }
         // A comment left open on this line hides the lines after it.
         let continues = if open_comment.is_some() { 0 } else { 2 };
@@ -2202,5 +2215,28 @@ mod tests {
     fn unclosed_backtick_run_does_not_misalign_later_code_span() {
         let input = "Document ``unclosed and `[due:: 2026-12-18]` syntax";
         assert_eq!(without_task_signs(input), input);
+    }
+
+    #[test]
+    fn a_bold_idea_label_is_read_without_its_asterisks() {
+        let body = "**Later:** device profiles and network simulation
+
+                    **Next: test the staff second factor.** Authenticator apps first
+
+                    - __Idea:__ a tiny menu bar token meter
+
+                    TODO: keep **this** bold
+";
+        let items = lines_with_ideas(body, "markdown", "plan.md", Local::now(), None);
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Later: device profiles and network simulation",
+                "Next: test the staff second factor. Authenticator apps first",
+                "Idea: a tiny menu bar token meter",
+                "TODO: keep **this** bold",
+            ]
+        );
     }
 }

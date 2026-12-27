@@ -163,7 +163,7 @@ reserve.
 | Bear and Apple Notes | the same lines, from notes changed in the last four months |
 | Apple Reminders | open reminders from every list (title and notes), skipping reminders that were due in the past week |
 | Your repositories | `TODO:` and `FIXME:` comments in repositories you committed to recently, and aider's chat history |
-| GitHub | open issues assigned to you or opened by you (`gh`) |
+| GitHub | open issues assigned to you or opened by you (`gh`), up to 1000 of each; a search that fails or comes back full is reported |
 | Notion, Linear, Jira | recent pages and your open issues, when `NOTION_TOKEN`, `LINEAR_API_KEY` or `JIRA_URL` + `JIRA_EMAIL` + `JIRA_API_TOKEN` are set |
 
 By default, Markdown discovery also checks Obsidian's local vault registry for vaults outside the
@@ -207,8 +207,10 @@ Each task folder is its own local git repository, with one checkpoint commit per
 (`sleepytoken/2026-12-08-<task>`) and never pushed. The report says how to keep it, continue it the
 next night (`sleepytoken pin "continue <folder>"`), or throw it away. In a fix, `TASK.md`, `GRILL.md`,
 `SPEC.md`, `NOTES.md` and `DONE.md` are in the worktree's `.sleepytoken/` folder, apart from your own files. To keep
-that folder out of commits, the line `.sleepytoken/` is added to your repository's `.git/info/exclude`; delete the
-line when you have no fix worktree left. Checkpoint commits use
+that folder out of commits, the line `.sleepytoken/` is added to your repository's `.git/info/exclude`, with
+`/.aider.chat.history.md`, `/.aider.input.history` and `/.aider.tags.cache.v*` for the history and cache aider writes
+at the top; delete those lines when you have no fix worktree left. Checkpoints leave aider's files out even if your
+`.gitignore` lets them in. Checkpoint commits use
 `--no-verify`, so your repository's `pre-commit` and `commit-msg` hooks do not run on them and a
 failing check never loses work; run your hooks on the branch before you merge or push it.
 
@@ -273,6 +275,7 @@ markdown = ["~/vault"]          # note folders (replaces the defaults)
 org = ["~/org"]                 # org folders or files (default: the markdown folders;
                                 # without those, ~/org, ~/Org, ~/Documents/org, ~/notes, ~/Notes)
 exclude = ["~/vault/Private"]   # files or folders not to read as notes
+skip_issues = ["me/app#12"]     # GitHub issues never to pick (owner/repo#12 or the issue's URL)
 repos = ["~/code"]              # where your repositories are
 
 [agents.gemini]

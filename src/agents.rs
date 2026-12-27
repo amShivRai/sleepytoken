@@ -260,6 +260,9 @@ const BUILTINS: &[Builtin] = &[
             "aider",
             "--yes-always",
             "--no-auto-commits",
+            // `--yes-always` would otherwise answer yes to adding `.aider*` to the repository's
+            // own `.gitignore`. sleepytoken keeps aider's files out of its checkpoints itself.
+            "--no-gitignore",
             "--message",
             "{prompt}",
         ],
@@ -670,7 +673,7 @@ pub fn missing_config_dir(name: &str, over: &AgentOverride) -> Option<String> {
 /// Where the first word of an agent's command is. `~/` is expanded first, as it is everywhere
 /// else in the config, so a custom agent at `~/bin/my-agent` is found (#103).
 fn command_path(bin: &str) -> Option<PathBuf> {
-    if bin.starts_with("~/") {
+    if bin != "~" && util::is_under_home(bin) {
         let path = util::expand(bin);
         return (path.is_file() && util::is_executable(&path)).then_some(path);
     }
@@ -956,6 +959,7 @@ command = ["/bin/echo"]
         assert!(!codex.iter().any(|a| a.contains("network_access")));
         assert!(!argv("gemini").contains(&"yolo".to_string()));
         assert!(!argv("qwen").contains(&"--yolo".to_string()));
+        assert!(argv("aider").contains(&"--no-gitignore".to_string()));
         // An agent with no restricted mode picks with its own command.
         let grok = agents.iter().find(|a| a.name == "grok").unwrap();
         assert_eq!(grok.picking().command, grok.command);

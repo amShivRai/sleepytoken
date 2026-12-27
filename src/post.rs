@@ -101,7 +101,8 @@ pub fn parse_issue(url: &str) -> Option<String> {
 pub fn publish(url: &str, body: &str) -> Result<String> {
     let Some(gh) = util::which("gh") else {
         bail!(
-            "posting needs the `gh` CLI: install it (`brew install gh`) and sign in with `gh auth login`"
+            "posting needs the `gh` CLI: install it ({}) and sign in with `gh auth login`",
+            gh_install()
         );
     };
     let path = std::env::temp_dir().join(format!(
@@ -134,6 +135,17 @@ pub fn publish(url: &str, body: &str) -> Result<String> {
     )
 }
 
+/// How to install `gh` on this system: Homebrew is macOS's, so Windows and Linux get their own.
+fn gh_install() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "`brew install gh`"
+    } else if cfg!(windows) {
+        "`winget install --id GitHub.cli`"
+    } else {
+        "see https://github.com/cli/cli#installation"
+    }
+}
+
 /// Writes a draft the way a run does, so a test can read one back.
 #[cfg(test)]
 fn write_draft(state_dir: &Path, body: &str) -> Result<()> {
@@ -146,6 +158,19 @@ fn write_draft(state_dir: &Path, body: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gh_install_hint_fits_the_system() {
+        let hint = gh_install();
+        assert_eq!(hint.contains("brew"), cfg!(target_os = "macos"), "{hint}");
+        assert_eq!(hint.contains("winget"), cfg!(windows), "{hint}");
+        if !cfg!(any(target_os = "macos", windows)) {
+            assert!(
+                hint.contains("https://github.com/cli/cli#installation"),
+                "{hint}"
+            );
+        }
+    }
 
     #[test]
     fn an_issue_url_is_read_in_the_shape_gh_takes() {

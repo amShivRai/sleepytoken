@@ -6,6 +6,12 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Local};
 
 pub fn home() -> PathBuf {
+    // Windows has no variable that moves the home folder, so the tests in tests/ have one of
+    // their own. A release build does not read it.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("SLEEPYTOKEN_TEST_HOME") {
+        return PathBuf::from(dir);
+    }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -13,10 +19,33 @@ pub fn expand(path: &str) -> PathBuf {
     if path == "~" {
         return home();
     }
-    match path.strip_prefix("~/") {
-        Some(rest) => home().join(rest.trim_start_matches(std::path::is_separator)),
+    match under_tilde(path) {
+        Some(rest) => {
+            let relative = rest.trim_start_matches(std::path::is_separator);
+            if matches!(
+                Path::new(relative).components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) {
+                return PathBuf::from(path);
+            }
+            home().join(relative)
+        }
         None => PathBuf::from(path),
     }
+}
+
+/// What follows `~/` at the start of `path`, or `~\` on Windows, where `\` is a separator too, so
+/// `~\notes` is the home folder's `notes` there as `~/notes` is. On Unix a `\` is part of a file
+/// name, so `~\notes` stays a name.
+fn under_tilde(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix('~')?;
+    rest.strip_prefix('/')
+        .or_else(|| rest.strip_prefix('\\').filter(|_| cfg!(windows)))
+}
+
+/// Whether `expand` reads `path` from the home folder: `~` alone, or `~` and a separator.
+pub fn is_under_home(path: &str) -> bool {
+    path == "~" || under_tilde(path).is_some()
 }
 
 /// A relative folder made absolute against the current folder, so a path written down now still
@@ -48,16 +77,18 @@ pub fn tilde(path: &Path) -> String {
 
 /// [`tilde`], quoted for a shell when it needs it, so a command built with it can be pasted as
 /// is: `~/'My Projects/app'`. The `~/` stays outside the quotes, where the shell expands it.
+/// On Windows it is the whole path, quoted for PowerShell 7: see [`windows_shell_path`].
 pub fn shell_path(path: &Path) -> String {
+    if cfg!(windows) {
+        return windows_shell_path(&path.display().to_string());
+    }
     // The home folder alone is `~`, which needs no quotes and quoted would not expand. A folder
     // that is really named `~` is not the home folder and keeps its quotes.
     let home = home();
     if !home.as_os_str().is_empty() && path == home {
         return "~".into();
     }
-    let plain = |c: char| {
-        c.is_ascii_alphanumeric() || "/._-+@%,:=".contains(c) || (cfg!(windows) && c == '\\')
-    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@%,:=".contains(c);
     let (head, rest) = match path.strip_prefix(&home) {
         Ok(rel) if !home.as_os_str().is_empty() => ("~/", under_home(rel)),
         _ => ("", path.display().to_string()),
@@ -66,6 +97,27 @@ pub fn shell_path(path: &Path) -> String {
         return format!("{head}{rest}");
     }
     format!("{head}'{}'", rest.replace('\'', "'\\''"))
+}
+
+/// PowerShell 7 interprets typographic quotes as delimiters too.
+fn windows_shell_path(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "\\/._-:".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path.to_string();
+    }
+    if path.contains(['$', '`', '“', '”', '„', '‟']) && !path.contains(['‘', '’', '‚', '‛'])
+    {
+        return format!("'{}'", path.replace('\'', "''"));
+    }
+    let mut escaped = String::from("\"");
+    for ch in path.chars() {
+        if matches!(ch, '$' | '`' | '"' | '“' | '”' | '„' | '‟') {
+            escaped.push('`');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
 }
 
 /// A percent the user set, as they wrote it: `20` stays `20` and `12.5` stays `12.5`, not
@@ -303,13 +355,39 @@ pub struct Output {
     pub stdout: String,
 }
 
+pub fn run_search(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    capture(cmd, limit, true)
+}
+
 pub fn run_capture(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    capture(cmd, limit, false)
+}
+
+fn capture(cmd: &mut Command, limit: Duration, _search: bool) -> Option<Output> {
+    #[cfg(windows)]
+    if _search {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::runner::job::CREATE_SUSPENDED);
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(windows)]
+    let _job = if _search {
+        use crate::runner::job;
+        let tree = job::Job::holding(&child);
+        if tree.is_none() || !job::resume(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        tree
+    } else {
+        None
+    };
     let mut stdout = child.stdout.take()?;
     // The reader fills a shared buffer instead of being joined: a process the command left
     // running in the background keeps the pipe open after the command itself has exited or been
@@ -335,6 +413,10 @@ pub fn run_capture(cmd: &mut Command, limit: Duration) -> Option<Output> {
             Ok(Some(status)) => break Some(status),
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => {
+                #[cfg(windows)]
+                if let Some(job) = &_job {
+                    job.terminate();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -705,13 +787,19 @@ mod tests {
     }
 
     #[test]
+    fn the_home_folder_reads_as_a_tilde() {
+        let home = home();
+        assert_eq!(tilde(&home), "~");
+        assert_eq!(expand(&tilde(&home)), home);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn shell_paths_are_quoted_only_when_they_need_it() {
         let home = home();
         assert_eq!(shell_path(&home.join("code/app")), "~/code/app");
         // The home folder itself is `~`: not `~/`, and not `~/''`, an empty quoted name.
-        assert_eq!(tilde(&home), "~");
         assert_eq!(shell_path(&home), "~");
-        assert_eq!(expand(&tilde(&home)), home);
         assert_eq!(shell_path(Path::new("~")), "'~'");
         assert_eq!(
             shell_path(&home.join("My Projects/app")),
@@ -728,11 +816,47 @@ mod tests {
         let note = home.join("notes").join("IDEAS.md");
         assert_eq!(tilde(&note), "~/notes/IDEAS.md");
         assert_eq!(expand(&tilde(&note)), note);
+        if cfg!(unix) {
+            assert_eq!(
+                shell_path(&home.join("My Projects").join("app")),
+                "~/'My Projects/app'"
+            );
+            assert_eq!(shell_path(&home.join("code").join("app")), "~/code/app");
+        }
+    }
+
+    #[test]
+    fn windows_paths_are_quoted_for_powershell_7() {
+        assert_eq!(windows_shell_path(r"C:\code\app"), r"C:\code\app");
         assert_eq!(
-            shell_path(&home.join("My Projects").join("app")),
-            "~/'My Projects/app'"
+            windows_shell_path(r"C:\Users\O'Brien\My Projects\app"),
+            r#""C:\Users\O'Brien\My Projects\app""#
         );
-        assert_eq!(shell_path(&home.join("code").join("app")), "~/code/app");
+        // `~` and `,` mean something to PowerShell unquoted.
+        assert_eq!(windows_shell_path(r"C:\~\app"), r#""C:\~\app""#);
+        assert_eq!(windows_shell_path(r"C:\a,b"), r#""C:\a,b""#);
+        // PowerShell expands `$` and a backtick in double quotes, not in single ones.
+        assert_eq!(
+            windows_shell_path(r"C:\it's $HOME\app"),
+            r"'C:\it''s $HOME\app'"
+        );
+        assert_eq!(windows_shell_path(r"C:\a`b"), r"'C:\a`b'");
+        assert_eq!(windows_shell_path(r"C:\“quoted”"), r"'C:\“quoted”'");
+        assert_eq!(windows_shell_path(r"C:\I’m $HOME"), r#""C:\I’m `$HOME""#);
+        assert_eq!(windows_shell_path(r"C:\%TEMP%"), r#""C:\%TEMP%""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shell_path_is_written_out_whole() {
+        let home = home();
+        let app = home.join("code").join("app");
+        assert_eq!(
+            shell_path(&app),
+            windows_shell_path(&app.display().to_string())
+        );
+        assert!(!shell_path(&app).starts_with('~'));
+        assert!(!shell_path(&home.join("Kaan's app")).contains(r"'\''"));
     }
 
     #[cfg(unix)]
@@ -742,6 +866,24 @@ mod tests {
         assert_eq!(tilde(&note), r"~/notes\draft.md");
         assert_eq!(expand(&tilde(&note)), note);
         assert_eq!(shell_path(&note), r"~/'notes\draft.md'");
+        assert_eq!(expand(r"~\notes"), PathBuf::from(r"~\notes"));
+        assert!(!is_under_home(r"~\notes"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tilde_and_a_backslash_is_the_home_folder_on_windows() {
+        let home = home();
+        for path in [r"~\D:\notes", r"~/D:notes"] {
+            assert_eq!(expand(path), PathBuf::from(path));
+        }
+        assert_eq!(expand(r"~\notes"), home.join("notes"));
+        assert_eq!(expand(r"~\notes\work"), home.join(r"notes\work"));
+        assert_eq!(expand(r"~\\notes"), home.join("notes"));
+        assert!(is_under_home(r"~\bin\stop.cmd"));
+        // A name that only starts with `~` is not the home folder.
+        assert_eq!(expand(r"~notes\x"), PathBuf::from(r"~notes\x"));
+        assert!(!is_under_home("~notes"));
     }
 
     #[test]
@@ -848,6 +990,7 @@ mod tests {
         assert_eq!(cut("abcdef", 4), "abc…");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_path_quotes_literal_tilde_relative_paths() {
         assert_eq!(shell_path(Path::new("~/app")), "'~/app'");

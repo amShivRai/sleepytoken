@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,7 +80,7 @@ command = {steady}
 }
 
 fn sleepytoken(root: &Path, config: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sleepytoken"));
+    let mut cmd = common::sleepytoken(root);
     cmd.env("SLEEPYTOKEN_HOME", root.join("state"))
         .env("SLEEPYTOKEN_NO_NOTIFY", "1")
         .env("NO_COLOR", "1")
@@ -1474,4 +1476,58 @@ fn a_stop_check_that_finishes_after_wake_does_not_start_a_task() {
         .path();
     let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
     assert!(!events.contains(r#""kind":"phase""#), "{events}");
+}
+
+#[test]
+fn failed_preparation_restores_selected_pins_in_order() {
+    let (_tmp, root, config) = setup();
+    let task = root.join("continued");
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(task.join("TASK.md"), "# Continue this\nKind: build\n").unwrap();
+    std::fs::write(task.join(".sleepytoken"), "occupied").unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let original = format!(
+        "- first pin\n- continue {}\n- waiting pin\n",
+        task.display()
+    );
+    std::fs::write(&queue, &original).unwrap();
+    let run = sleepytoken(&root, &config)
+        .args([
+            "run",
+            "--for",
+            "1m",
+            "--agents",
+            "steady",
+            "--max-tasks",
+            "2",
+            "--out",
+        ])
+        .arg(root.join("nights"))
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("could not prepare continued"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(queue).unwrap(), original);
+}
+
+#[test]
+fn pin_reports_an_unreadable_queue_without_appending() {
+    let (_tmp, root, config) = setup();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let contents = b"- bad \xff\n";
+    std::fs::write(&queue, contents).unwrap();
+    let result = sleepytoken(&root, &config)
+        .args(["pin", "fix login"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("reading") && error.contains("queue.md"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(queue).unwrap(), contents);
 }
