@@ -119,13 +119,15 @@ fn github_from(
     items
 }
 
-/// The repository and number of a `skip_issues` entry, written `owner/repo#12` or as the
-/// issue's URL.
-fn skip_target(entry: &str) -> Option<(&str, u64)> {
-    let host = std::env::var("GH_HOST").unwrap_or_default();
-    target_on(entry, if host.is_empty() { "github.com" } else { &host })
+fn github_host() -> String {
+    std::env::var("GH_HOST")
+        .ok()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "github.com".into())
 }
 
+/// The repository and number of a `skip_issues` entry, written `owner/repo#12` or as the
+/// issue's URL.
 fn target_on<'a>(entry: &'a str, active_host: &str) -> Option<(&'a str, u64)> {
     let entry = entry.trim();
     let url = entry.split_once("://").and_then(|(scheme, rest)| {
@@ -160,19 +162,27 @@ fn target_on<'a>(entry: &'a str, active_host: &str) -> Option<(&'a str, u64)> {
 
 /// Whether the issue at `url` is listed in `sources.skip_issues`.
 pub fn skipped(url: &str, skip: &[String]) -> bool {
-    let Some((candidate, id)) = skip_target(url) else {
+    skipped_on(url, skip, &github_host())
+}
+
+fn skipped_on(url: &str, skip: &[String], host: &str) -> bool {
+    let Some((candidate, id)) = target_on(url, host) else {
         return false;
     };
     skip.iter()
-        .filter_map(|entry| skip_target(entry))
+        .filter_map(|entry| target_on(entry, host))
         .any(|(repo, number)| id == number && candidate.eq_ignore_ascii_case(repo))
 }
 
 /// What `config` and a run say about the `skip_issues` entries that skip nothing.
 pub fn skip_problem(skip: &[String]) -> Option<String> {
+    skip_problem_on(skip, &github_host())
+}
+
+fn skip_problem_on(skip: &[String], host: &str) -> Option<String> {
     let bad: Vec<String> = skip
         .iter()
-        .filter(|entry| skip_target(entry).is_none())
+        .filter(|entry| target_on(entry, host).is_none())
         .map(|entry| format!("{entry:?}"))
         .collect();
     (!bad.is_empty()).then(|| {
@@ -812,7 +822,7 @@ mod tests {
 
     #[test]
     fn skip_list_takes_owner_repo_number_and_issue_urls() {
-        use super::skipped;
+        let skipped = |url: &str, skip: &[String]| super::skipped_on(url, skip, "github.com");
         for entry in [
             "Me/app#12",
             "HTTPS://WWW.GITHUB.COM/me/app/issues/12",
@@ -846,6 +856,11 @@ mod tests {
     fn explicit_issue_urls_only_match_the_active_github_host() {
         let host = "git.example.org";
         let issue = "https://Git.Example.org/me/app/issues/4";
+        let skip = [issue.to_string()];
+        assert!(super::skipped_on(issue, &skip, host));
+        assert_eq!(super::skip_problem_on(&skip, host), None);
+        assert!(!super::skipped_on(issue, &skip, "github.com"));
+        assert!(super::skip_problem_on(&skip, "github.com").is_some());
         assert_eq!(
             super::target_on(issue, host),
             super::target_on("me/app#4", host)
@@ -860,7 +875,7 @@ mod tests {
 
     #[test]
     fn malformed_skip_entries_are_reported() {
-        use super::skip_problem;
+        let skip_problem = |skip: &[String]| super::skip_problem_on(skip, "github.com");
         let good = [
             "me/app#12",
             "A-b/c.d_e#3",

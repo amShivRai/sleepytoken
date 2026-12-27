@@ -1507,5 +1507,7 @@ fn failed_preparation_restores_selected_pins_in_order() {
         .output()
         .unwrap();
     assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("could not prepare continued"), "{stderr}");
     assert_eq!(std::fs::read_to_string(queue).unwrap(), original);
 }
