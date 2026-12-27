@@ -720,7 +720,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     // it for the next night. Remember every pin taken, including one that
     // matches the prompt, so a stop before any work starts can put it back.
     let (queued, wait) =
-        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1);
+        take_queue(|pins| runs_first(opts.prompt.as_deref(), pins, opts.max_tasks).1)?;
     // The waiting pins are the last non-prompt ones (runs_first fills the
     // slots in order), so drop them by position: a pin queued twice keeps
     // the copy that fits.

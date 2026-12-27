@@ -755,6 +755,12 @@ pub(crate) enum PinOutcome {
 /// `text` is a queue line as `pin` writes it, `[repo <folder>] <task>` or plain text.
 pub(crate) fn pin_queued(text: &str) -> Result<PinOutcome> {
     let path = night::queue_path();
+    let dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(util::state_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let _guard = tasks::lock_queue(&path).with_context(|| format!("locking {}", path.display()))?;
     let line = text.replace('\n', " ");
     let queued = std::fs::read_to_string(&path).unwrap_or_default();
     let wanted = same_pin_text(line.trim());
@@ -764,11 +770,6 @@ pub(crate) fn pin_queued(text: &str) -> Result<PinOutcome> {
     {
         return Ok(PinOutcome::Already(line.trim().to_string()));
     }
-    let dir = path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(util::state_dir);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

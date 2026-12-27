@@ -702,6 +702,22 @@ pub fn queue_path() -> PathBuf {
     util::state_dir().join("queue.md")
 }
 
+// Every queue writer must hold this guard from the first read through the final write.
+// Lock a stable sibling so replacing queue.md cannot invalidate the lock.
+pub(crate) fn lock_queue(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// The tasks pinned in `text`: `- ` lines with something after the prefix. A byte order mark,
 /// which some Windows editors put at the start of a file, does not hide the first pin.
 pub fn queue_items(text: &str) -> Vec<String> {
@@ -717,18 +733,23 @@ pub fn queue_items(text: &str) -> Vec<String> {
 /// Takes the pinned tasks off the queue, all but the ones `keep` picks from
 /// them, which stay queued in their order. Returns every pin read and the
 /// ones kept. The queue is written once, so a failed write leaves it whole.
-pub fn take_queue(keep: impl FnOnce(&[String]) -> Vec<String>) -> (Vec<String>, Vec<String>) {
+pub fn take_queue(
+    keep: impl FnOnce(&[String]) -> Vec<String>,
+) -> std::io::Result<(Vec<String>, Vec<String>)> {
     let path = queue_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _guard = lock_queue(&path)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let items = queue_items(&text);
     let kept = keep(&items);
     if !items.is_empty() {
         let rest: String = kept.iter().map(|i| format!("- {i}\n")).collect();
-        if let Err(err) = std::fs::write(&path, rest) {
-            crate::ui::fail(&format!("failed to clear {}: {err}", path.display()));
-        }
+        std::fs::write(&path, rest)?;
     }
-    (items, kept)
+    Ok((items, kept))
 }
 
 /// Puts `items` back at the top of the queue, ahead of anything pinned since
@@ -739,6 +760,7 @@ pub fn restore_queue(items: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     let path = queue_path();
+    let _guard = lock_queue(&path)?;
     let queued = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -854,6 +876,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn queue_writers_exclude_each_other_across_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/queue.md");
+        let guard = lock_queue(&path).unwrap();
+        std::fs::write(&path, "- first").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        guard.unlock().unwrap();
+        other.try_lock().unwrap();
+    }
 
     #[test]
     fn queue_items_skip_blank_bullets() {

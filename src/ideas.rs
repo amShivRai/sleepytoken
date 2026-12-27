@@ -100,7 +100,7 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
                 ticks = 0;
             }
         } else if ticks == 0 && bytes[i..].starts_with(open.as_bytes()) {
-            if inner[..i].ends_with(char::is_whitespace)
+            if inner[..i].ends_with(|c: char| c.is_whitespace() || "([{".contains(c))
                 && inner[i + 2..].starts_with(char::is_alphanumeric)
             {
                 nested += 1;
@@ -724,6 +724,10 @@ mod tests {
             "Next: test the login. Then the rest"
         );
         assert_eq!(without_label_emphasis("__Idea:__ a menu"), "Idea: a menu");
+        assert_eq!(
+            without_label_emphasis("**TODO: keep (**this**) bold**"),
+            "TODO: keep (**this**) bold"
+        );
         assert_eq!(
             without_label_emphasis("**TODO: keep **this** bold**"),
             "TODO: keep **this** bold"
