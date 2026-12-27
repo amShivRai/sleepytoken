@@ -1,4 +1,16 @@
+#[cfg(any(unix, debug_assertions))]
 mod common;
+
+#[cfg(any(unix, debug_assertions))]
+#[test]
+fn the_launcher_clears_the_state_folder_override() {
+    let root = tempfile::tempdir().unwrap();
+    let cmd = common::sleepytoken(root.path());
+    assert!(
+        cmd.get_envs()
+            .any(|(key, value)| key == "SLEEPYTOKEN_HOME" && value.is_none())
+    );
+}
 
 // A release build on Windows has no way to move the home folder.
 #[cfg(any(unix, debug_assertions))]

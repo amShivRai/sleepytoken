@@ -14,6 +14,7 @@ pub fn sleepytoken(home: &Path) -> Command {
         .env("HOME", home)
         .env("USERPROFILE", home);
     for var in [
+        "SLEEPYTOKEN_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "XDG_CONFIG_HOME",
