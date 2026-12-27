@@ -65,6 +65,7 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
     }
     let inner = &line[open.len()..];
     let mut ticks = 0;
+    let mut nested = 0;
     let bytes = inner.as_bytes();
     // An unmatched run of backticks is literal text. Remember the last run
     // of each length so looking for a match never rescans the rest of the line.
@@ -85,7 +86,10 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
     }
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'`' {
+        if ticks == 0 && bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation)
+        {
+            i += 2;
+        } else if bytes[i] == b'`' {
             let start = i;
             while bytes.get(i) == Some(&b'`') {
                 i += 1;
@@ -96,7 +100,25 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
                 ticks = 0;
             }
         } else if ticks == 0 && bytes[i..].starts_with(open.as_bytes()) {
-            break;
+            if inner[..i].ends_with(char::is_whitespace)
+                && inner[i + 2..].starts_with(char::is_alphanumeric)
+            {
+                nested += 1;
+                i += 2;
+                continue;
+            }
+            if open == "__"
+                && inner[..i].ends_with(char::is_alphanumeric)
+                && inner[i + 2..].starts_with(char::is_alphanumeric)
+            {
+                i += 2;
+                continue;
+            }
+            if nested == 0 {
+                break;
+            }
+            nested -= 1;
+            i += 2;
         } else {
             i += 1;
         }
@@ -702,6 +724,18 @@ mod tests {
             "Next: test the login. Then the rest"
         );
         assert_eq!(without_label_emphasis("__Idea:__ a menu"), "Idea: a menu");
+        assert_eq!(
+            without_label_emphasis("**TODO: keep **this** bold**"),
+            "TODO: keep **this** bold"
+        );
+        assert_eq!(
+            without_label_emphasis(r"**TODO: support \` plus `**/*.rs` globs**"),
+            r"TODO: support \` plus `**/*.rs` globs"
+        );
+        assert_eq!(
+            without_label_emphasis("__TODO: preserve foo__bar names__"),
+            "TODO: preserve foo__bar names"
+        );
         assert_eq!(
             without_label_emphasis("**TODO**: write it"),
             "TODO: write it"

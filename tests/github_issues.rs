@@ -60,9 +60,10 @@ fn a_malformed_skip_entry_is_reported_by_config_and_run() {
     } else {
         ("/bin/sh".to_string(), "-c")
     };
+    let shell = toml::Value::String(shell);
     let extra = format!(
         "skip_issues = [\"#12\", \"me/app#3\"]\n\
-         [agents.standin]\ncommand = ['{shell}', '{flag}', 'exit 0', '{{prompt}}']\n"
+         [agents.standin]\ncommand = [{shell}, '{flag}', 'exit 0', '{{prompt}}']\n"
     );
     for args in [
         &["config"][..],

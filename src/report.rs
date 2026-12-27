@@ -340,7 +340,7 @@ pub fn write(
         }
         match (&t.branch, &t.repo) {
             (Some(b), Some(repo)) => s.push_str(&format!(
-                "Keep: `git -C {repo} log {b}` and merge it yourself (its checkpoint commits skipped your `pre-commit` and `commit-msg` hooks, so run those checks before you merge) · Continue: `sleepytoken pin \"continue {task}\"` · Discard: `git -C {repo} worktree remove {dir} && git -C {repo} branch -D {b}`. If Git reports a dirty worktree, review its changes and move any Aider files you want to keep before retrying. After your last fix there, remove only the lines sleepytoken added to its `.git/info/exclude` (`.sleepytoken/` and the `/.aider` ones); leave rules that were there before.\n",
+                "Keep: `git -C {repo} log {b}` and merge it yourself (its checkpoint commits skipped your `pre-commit` and `commit-msg` hooks, so run those checks before you merge) · Continue: `sleepytoken pin \"continue {task}\"` · Discard: `git -C {repo} worktree remove {dir} && git -C {repo} branch -D {b}`. If Git reports a dirty worktree, review its changes, move any files you want to keep, and remove only the unwanted files before retrying. After your last fix there, remove only the lines sleepytoken added to its `.git/info/exclude` (`.sleepytoken/` and the `/.aider` ones); leave rules that were there before.\n",
                 repo = util::shell_path(repo),
                 // Continue sits in double quotes, where single quotes would become part of the
                 // path, so it takes the plain path as a build task does.

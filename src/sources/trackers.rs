@@ -122,6 +122,11 @@ fn github_from(
 /// The repository and number of a `skip_issues` entry, written `owner/repo#12` or as the
 /// issue's URL.
 fn skip_target(entry: &str) -> Option<(&str, u64)> {
+    let host = std::env::var("GH_HOST").unwrap_or_default();
+    target_on(entry, if host.is_empty() { "github.com" } else { &host })
+}
+
+fn target_on<'a>(entry: &'a str, active_host: &str) -> Option<(&'a str, u64)> {
     let entry = entry.trim();
     let url = entry.split_once("://").and_then(|(scheme, rest)| {
         (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
@@ -130,8 +135,9 @@ fn skip_target(entry: &str) -> Option<(&str, u64)> {
     let (repo, number) = match url {
         Some(url) => {
             let (host, path) = url.split_once('/')?;
-            if !host.eq_ignore_ascii_case("github.com")
-                && !host.eq_ignore_ascii_case("www.github.com")
+            if !host.eq_ignore_ascii_case(active_host)
+                && !(active_host.eq_ignore_ascii_case("github.com")
+                    && host.eq_ignore_ascii_case("www.github.com"))
             {
                 return None;
             }
@@ -834,6 +840,22 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_issue_urls_only_match_the_active_github_host() {
+        let host = "git.example.org";
+        let issue = "https://Git.Example.org/me/app/issues/4";
+        assert_eq!(
+            super::target_on(issue, host),
+            super::target_on("me/app#4", host)
+        );
+        assert_eq!(super::target_on(issue, host), Some(("me/app", 4)));
+        assert_eq!(super::target_on(issue, "github.com"), None);
+        assert_eq!(
+            super::target_on("https://github.com/me/app/issues/4", host),
+            None
+        );
     }
 
     #[test]
