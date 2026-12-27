@@ -45,7 +45,7 @@ pub fn github(repos: &[PathBuf], problem: impl FnMut(String)) -> Option<Vec<Item
     // Run the file that was found: a bare `gh` would not start a `gh.cmd` on Windows.
     let gh = util::which("gh")?;
     let search =
-        |flag: &str| util::run_capture(Command::new(&gh).args(search_args(flag)), GITHUB_TIMEOUT);
+        |flag: &str| util::run_search(Command::new(&gh).args(search_args(flag)), GITHUB_TIMEOUT);
     Some(github_from(repos, search, problem))
 }
 
@@ -123,13 +123,18 @@ fn github_from(
 /// issue's URL.
 fn skip_target(entry: &str) -> Option<(&str, u64)> {
     let entry = entry.trim();
-    let url = entry
-        .strip_prefix("https://")
-        .or_else(|| entry.strip_prefix("http://"));
+    let url = entry.split_once("://").and_then(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            .then_some(rest)
+    });
     let (repo, number) = match url {
         Some(url) => {
-            let path = url.strip_prefix("www.").unwrap_or(url);
-            let path = path.strip_prefix("github.com/")?;
+            let (host, path) = url.split_once('/')?;
+            if !host.eq_ignore_ascii_case("github.com")
+                && !host.eq_ignore_ascii_case("www.github.com")
+            {
+                return None;
+            }
             // A link copied from the browser may point at one comment.
             let path = path.split(['#', '?']).next()?.trim_end_matches('/');
             path.rsplit_once("/issues/")?
@@ -149,11 +154,12 @@ fn skip_target(entry: &str) -> Option<(&str, u64)> {
 
 /// Whether the issue at `url` is listed in `sources.skip_issues`.
 pub fn skipped(url: &str, skip: &[String]) -> bool {
+    let Some((candidate, id)) = skip_target(url) else {
+        return false;
+    };
     skip.iter()
         .filter_map(|entry| skip_target(entry))
-        .any(|(repo, number)| {
-            url.eq_ignore_ascii_case(&format!("https://github.com/{repo}/issues/{number}"))
-        })
+        .any(|(repo, number)| id == number && candidate.eq_ignore_ascii_case(repo))
 }
 
 /// What `config` and a run say about the `skip_issues` entries that skip nothing.
@@ -803,6 +809,7 @@ mod tests {
         use super::skipped;
         for entry in [
             "Me/app#12",
+            "HTTPS://WWW.GITHUB.COM/me/app/issues/12",
             " me/app#12 ",
             "https://github.com/Me/app/issues/12",
             " https://github.com/me/app/issues/12/ ",
@@ -810,6 +817,10 @@ mod tests {
             "https://github.com/me/app/issues/12?x=1",
         ] {
             let skip = [entry.to_string()];
+            assert!(skipped(
+                "https://GitHub.com/Me/app/issues/12/?ref=a#details",
+                &skip
+            ));
             assert!(
                 skipped("https://github.com/me/app/issues/12", &skip),
                 "{entry}"

@@ -125,7 +125,14 @@ fn a_missing_out_folder_reads_as_no_night_yet() {
     // the default `~/sleepytoken` there is the real one.
     let config = tmp.path().join("config.toml");
     let missing = tmp.path().join("sleepytoken");
-    std::fs::write(&config, format!("out = '{}'\n", missing.display())).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "out = {}\n",
+            toml::Value::String(missing.display().to_string())
+        ),
+    )
+    .unwrap();
     for cmd in ["report", "replay"] {
         let out = Command::new(env!("CARGO_BIN_EXE_sleepytoken"))
             .env("SLEEPYTOKEN_HOME", tmp.path().join("state"))

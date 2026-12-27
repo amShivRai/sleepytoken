@@ -17,9 +17,9 @@ fn sleepytoken(root: &Path, extra: &str, args: &[&str]) -> Output {
     std::fs::write(
         &config,
         format!(
-            "out = '{}'\n[sources]\nonly = [\"github\"]\nrepos = ['{}']\n{extra}",
-            root.join("out").display(),
-            root.join("repos").display(),
+            "out = {}\n[sources]\nonly = [\"github\"]\nrepos = [{}]\n{extra}",
+            toml::Value::String(root.join("out").display().to_string()),
+            toml::Value::String(root.join("repos").display().to_string()),
         ),
     )
     .unwrap();
