@@ -296,7 +296,9 @@ fn absorb_line(line: &str, session: &mut Session) {
         return;
     }
     if let Ok(value) = serde_json::from_str::<Value>(line) {
-        if value["type"] == "session_meta" && value["payload"]["source"]["subagent"].is_object() {
+        if (value["type"] == "session_meta" && value["payload"]["source"]["subagent"].is_object())
+            || (value["entrypointInherited"] == true && value["promptSource"] == "sdk")
+        {
             session.scripted = true;
             return;
         }
@@ -750,6 +752,26 @@ mod tests {
         let s = read_file(&write(dir.path(), "meta.jsonl", &body)).unwrap();
 
         assert_eq!(s.users, ["add a dark mode toggle to the settings page"]);
+    }
+
+    #[test]
+    fn a_claude_run_that_inherits_the_desktop_entrypoint_is_scripted() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |body: &str| read_file(&write(dir.path(), "entrypoint.jsonl", body));
+
+        assert!(read(r#"{"type":"user","entrypoint":"sdk-cli","promptSource":"sdk","message":{"role":"user","content":"Extract the invoice total from the email below and return JSON"}}"#).is_none());
+        assert!(read(r#"{"type":"user","entrypoint":"claude-desktop","entrypointInherited":true,"promptSource":"sdk","message":{"role":"user","content":"Classify the support ticket below as bug, question or billing"}}"#).is_none());
+
+        let typed = "Build a small page that shows the kite wind forecast";
+        for marks in [
+            r#""promptSource":"sdk","origin":{"kind":"human"}"#,
+            r#""entrypointInherited":true"#,
+        ] {
+            let body = format!(
+                r#"{{"type":"user","entrypoint":"claude-desktop",{marks},"message":{{"role":"user","content":"{typed}"}}}}"#
+            );
+            assert_eq!(read(&body).unwrap().users, [typed], "{marks}");
+        }
     }
 
     #[test]

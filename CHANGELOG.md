@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `claude -p` run that a script starts inside the Claude desktop app stays out of the ideas, as other scripted runs do. Claude Code marks it with the app's own `entrypoint`, so its prompt was read as something you asked, and one that runs often came up first (#681).
 - `sources.skip_issues = ["me/app#12"]` keeps those GitHub issues out of the ideas, so one that is done or not for the night is not picked again. An entry can also be the issue's URL; one that is neither is named by `sleepytoken config` and `run`.
 - GitHub issues: each search reads up to 1000 issues, the most `gh search` gives, and waits up to 60 seconds; a search that fails, times out or comes back full is reported by `ideas` and `run`. Before, only the first 40 assigned and 40 authored issues were read, and a failed search looked like having none.
 - On Windows, a `gh` installed as `gh.cmd` or `gh.bat` is run. Before, it was found but not started, so no GitHub issues were read.
