@@ -66,6 +66,23 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
     let inner = &line[open.len()..];
     let mut ticks = 0;
     let bytes = inner.as_bytes();
+    // An unmatched run of backticks is literal text. Remember the last run
+    // of each length so looking for a match never rescans the rest of the line.
+    let mut last_run = std::collections::HashMap::new();
+    let mut at = 0;
+    if inner.contains('`') {
+        while at < bytes.len() {
+            if bytes[at] == b'`' {
+                let start = at;
+                while bytes.get(at) == Some(&b'`') {
+                    at += 1;
+                }
+                last_run.insert(at - start, start);
+            } else {
+                at += 1;
+            }
+        }
+    }
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'`' {
@@ -73,7 +90,7 @@ pub fn without_label_emphasis(line: &str) -> Cow<'_, str> {
             while bytes.get(i) == Some(&b'`') {
                 i += 1;
             }
-            if ticks == 0 {
+            if ticks == 0 && last_run.get(&(i - start)) != Some(&start) {
                 ticks = i - start;
             } else if ticks == i - start {
                 ticks = 0;
@@ -695,6 +712,14 @@ mod tests {
             "**Bold** words: TODO later"
         );
         assert_eq!(without_label_emphasis("**TODO: open"), "**TODO: open");
+        assert_eq!(
+            without_label_emphasis("**TODO: document the ` character**"),
+            "TODO: document the ` character"
+        );
+        assert_eq!(
+            without_label_emphasis("**TODO: ` and ``a**b``**"),
+            "TODO: ` and ``a**b``"
+        );
         assert_eq!(
             without_label_emphasis("**TODO: support `**/*.rs` globs**"),
             "TODO: support `**/*.rs` globs"
