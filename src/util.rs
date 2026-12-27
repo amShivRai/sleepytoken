@@ -309,13 +309,39 @@ pub struct Output {
     pub stdout: String,
 }
 
+pub fn run_search(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    capture(cmd, limit, true)
+}
+
 pub fn run_capture(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    capture(cmd, limit, false)
+}
+
+fn capture(cmd: &mut Command, limit: Duration, _search: bool) -> Option<Output> {
+    #[cfg(windows)]
+    if _search {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::runner::job::CREATE_SUSPENDED);
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(windows)]
+    let _job = if _search {
+        use crate::runner::job;
+        let tree = job::Job::holding(&child);
+        if tree.is_none() || !job::resume(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        tree
+    } else {
+        None
+    };
     let mut stdout = child.stdout.take()?;
     // The reader fills a shared buffer instead of being joined: a process the command left
     // running in the background keeps the pipe open after the command itself has exited or been
@@ -341,6 +367,10 @@ pub fn run_capture(cmd: &mut Command, limit: Duration) -> Option<Output> {
             Ok(Some(status)) => break Some(status),
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             _ => {
+                #[cfg(windows)]
+                if let Some(job) = &_job {
+                    job.terminate();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
