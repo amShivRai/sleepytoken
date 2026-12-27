@@ -77,16 +77,18 @@ pub fn tilde(path: &Path) -> String {
 
 /// [`tilde`], quoted for a shell when it needs it, so a command built with it can be pasted as
 /// is: `~/'My Projects/app'`. The `~/` stays outside the quotes, where the shell expands it.
+/// On Windows it is the whole path, quoted for PowerShell 7: see [`windows_shell_path`].
 pub fn shell_path(path: &Path) -> String {
+    if cfg!(windows) {
+        return windows_shell_path(&path.display().to_string());
+    }
     // The home folder alone is `~`, which needs no quotes and quoted would not expand. A folder
     // that is really named `~` is not the home folder and keeps its quotes.
     let home = home();
     if !home.as_os_str().is_empty() && path == home {
         return "~".into();
     }
-    let plain = |c: char| {
-        c.is_ascii_alphanumeric() || "/._-+@%,:=".contains(c) || (cfg!(windows) && c == '\\')
-    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@%,:=".contains(c);
     let (head, rest) = match path.strip_prefix(&home) {
         Ok(rel) if !home.as_os_str().is_empty() => ("~/", under_home(rel)),
         _ => ("", path.display().to_string()),
@@ -95,6 +97,27 @@ pub fn shell_path(path: &Path) -> String {
         return format!("{head}{rest}");
     }
     format!("{head}'{}'", rest.replace('\'', "'\\''"))
+}
+
+/// PowerShell 7 interprets typographic quotes as delimiters too.
+fn windows_shell_path(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "\\/._-:".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path.to_string();
+    }
+    if path.contains(['$', '`', '“', '”', '„', '‟']) && !path.contains(['‘', '’', '‚', '‛'])
+    {
+        return format!("'{}'", path.replace('\'', "''"));
+    }
+    let mut escaped = String::from("\"");
+    for ch in path.chars() {
+        if matches!(ch, '$' | '`' | '"' | '“' | '”' | '„' | '‟') {
+            escaped.push('`');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
 }
 
 /// A percent the user set, as they wrote it: `20` stays `20` and `12.5` stays `12.5`, not
@@ -764,13 +787,19 @@ mod tests {
     }
 
     #[test]
+    fn the_home_folder_reads_as_a_tilde() {
+        let home = home();
+        assert_eq!(tilde(&home), "~");
+        assert_eq!(expand(&tilde(&home)), home);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn shell_paths_are_quoted_only_when_they_need_it() {
         let home = home();
         assert_eq!(shell_path(&home.join("code/app")), "~/code/app");
         // The home folder itself is `~`: not `~/`, and not `~/''`, an empty quoted name.
-        assert_eq!(tilde(&home), "~");
         assert_eq!(shell_path(&home), "~");
-        assert_eq!(expand(&tilde(&home)), home);
         assert_eq!(shell_path(Path::new("~")), "'~'");
         assert_eq!(
             shell_path(&home.join("My Projects/app")),
@@ -787,11 +816,47 @@ mod tests {
         let note = home.join("notes").join("IDEAS.md");
         assert_eq!(tilde(&note), "~/notes/IDEAS.md");
         assert_eq!(expand(&tilde(&note)), note);
+        if cfg!(unix) {
+            assert_eq!(
+                shell_path(&home.join("My Projects").join("app")),
+                "~/'My Projects/app'"
+            );
+            assert_eq!(shell_path(&home.join("code").join("app")), "~/code/app");
+        }
+    }
+
+    #[test]
+    fn windows_paths_are_quoted_for_powershell_7() {
+        assert_eq!(windows_shell_path(r"C:\code\app"), r"C:\code\app");
         assert_eq!(
-            shell_path(&home.join("My Projects").join("app")),
-            "~/'My Projects/app'"
+            windows_shell_path(r"C:\Users\O'Brien\My Projects\app"),
+            r#""C:\Users\O'Brien\My Projects\app""#
         );
-        assert_eq!(shell_path(&home.join("code").join("app")), "~/code/app");
+        // `~` and `,` mean something to PowerShell unquoted.
+        assert_eq!(windows_shell_path(r"C:\~\app"), r#""C:\~\app""#);
+        assert_eq!(windows_shell_path(r"C:\a,b"), r#""C:\a,b""#);
+        // PowerShell expands `$` and a backtick in double quotes, not in single ones.
+        assert_eq!(
+            windows_shell_path(r"C:\it's $HOME\app"),
+            r"'C:\it''s $HOME\app'"
+        );
+        assert_eq!(windows_shell_path(r"C:\a`b"), r"'C:\a`b'");
+        assert_eq!(windows_shell_path(r"C:\“quoted”"), r"'C:\“quoted”'");
+        assert_eq!(windows_shell_path(r"C:\I’m $HOME"), r#""C:\I’m `$HOME""#);
+        assert_eq!(windows_shell_path(r"C:\%TEMP%"), r#""C:\%TEMP%""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shell_path_is_written_out_whole() {
+        let home = home();
+        let app = home.join("code").join("app");
+        assert_eq!(
+            shell_path(&app),
+            windows_shell_path(&app.display().to_string())
+        );
+        assert!(!shell_path(&app).starts_with('~'));
+        assert!(!shell_path(&home.join("Kaan's app")).contains(r"'\''"));
     }
 
     #[cfg(unix)]
@@ -925,6 +990,7 @@ mod tests {
         assert_eq!(cut("abcdef", 4), "abc…");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_path_quotes_literal_tilde_relative_paths() {
         assert_eq!(shell_path(Path::new("~/app")), "'~/app'");
