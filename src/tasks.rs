@@ -387,8 +387,8 @@ const AIDER_FILES: [&str; 3] = [
 fn add_excludes(info: &Path, build: bool) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(info.parent().unwrap_or(Path::new(".")))?;
-    let before = match std::fs::read_to_string(info) {
-        Ok(text) => text,
+    let before = match std::fs::read(info) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err),
     };
@@ -476,10 +476,10 @@ pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
         )
         .is_some_and(|o| o.ok);
         if !ok {
-            anyhow::bail!(
-                "could not initialize the build repository in {}",
+            crate::ui::fail(&format!(
+                "could not initialize the build repository in {}, so this task has no checkpoints",
                 task.dir.display()
-            );
+            ));
         }
     }
     if task.branch.is_none() && task.dir.join(".git").is_dir() {
@@ -882,12 +882,15 @@ fn task_md(task: &Task) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn exclude_read_errors_never_replace_the_existing_file() {
+    fn exclude_rules_go_after_bytes_that_are_not_utf8() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("exclude");
-        std::fs::write(&path, [0xff, 0x0a]).unwrap();
-        assert!(super::add_excludes(&path, true).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0x0a]);
+        std::fs::write(&path, b"caf\xe9/\n").unwrap();
+        super::add_excludes(&path, false).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(b"caf\xe9/\n.sleepytoken/\n"), "{after:?}");
+        super::add_excludes(&path, false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), after);
     }
 
     #[test]
