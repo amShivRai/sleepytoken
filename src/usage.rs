@@ -1142,6 +1142,51 @@ mod tests {
         assert!(usage.resets_at.is_none() && usage.blocked_until.is_none());
     }
 
+    // `claude -p /usage --output-format json` as Claude Code 2.1.316 prints it: a comma before the
+    // time instead of "at", and the year in a reset that falls in the next year.
+    #[test]
+    fn reads_claude_usage_as_claude_code_2_1_prints_it() {
+        let now = new_york(27, 9, 0);
+        let report = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "num_turns": 0,
+            "result": "You are currently using your subscription to power your Claude Code usage\n\n\
+                Current session: 35% used · resets Dec 27, 1:20pm (America/New_York)\n\
+                Current week (all models): 40% used · resets Jan 2, 2027, 11am (America/New_York)\n\n\
+                What's contributing to your usage?\n\
+                Approximate · sessions on this machine only · shares overlap\n\n\
+                Last 24h · 50 requests · 2 sessions\n\
+                \x20 40%  Start fresh when you switch tasks · run /clear\n",
+        })
+        .to_string();
+        let usage = claude_json(&report, now).unwrap();
+        assert_eq!(usage.left_percent, Some(65.0));
+        assert_eq!(usage.resets_at, Some(new_york(27, 13, 20)));
+        assert_eq!(usage.weekly_left_percent, Some(60.0));
+        assert!(usage.blocked_until.is_none());
+
+        let full = report.replace("40% used", "100% used");
+        let next_year = chrono_tz::America::New_York
+            .with_ymd_and_hms(2027, 1, 2, 11, 0, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        let usage = claude_json(&full, now).unwrap();
+        assert_eq!(usage.weekly_left_percent, Some(0.0));
+        assert_eq!(usage.blocked_until, Some(next_year));
+
+        // The printed year is the one used: the next Jan 2 from Dec 27, 2026 is in 2027, so a
+        // reset that says 2028 is read as 2028, not as the next Jan 2.
+        let later = full.replace("Jan 2, 2027", "Jan 2, 2028");
+        let printed_year = chrono_tz::America::New_York
+            .with_ymd_and_hms(2028, 1, 2, 11, 0, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        let usage = claude_json(&later, now).unwrap();
+        assert_eq!(usage.blocked_until, Some(printed_year));
+    }
+
     #[test]
     fn claude_full_window_blocks_until_reset() {
         let now = new_york(9, 14, 30);
