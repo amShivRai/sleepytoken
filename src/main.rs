@@ -289,7 +289,7 @@ fn trim_folder(folder: &str) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 enum PinKey {
     Continue(String),
     Text(String),

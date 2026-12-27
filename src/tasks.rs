@@ -792,22 +792,38 @@ fn restored_queue(
     // including a prompt in the middle and any duplicate pins.
     let prefix: String = waiting.iter().map(|pin| format!("- {pin}\n")).collect();
     match queued.strip_prefix(&prefix) {
-        Some(added) => with_restored(added, original),
-        None => with_restored(queued, items),
+        Some(added) => with_restored(added, original, &[]),
+        None => with_restored(queued, items, waiting),
     }
 }
 
 /// `queued` with `items` put back in front. A byte order mark at the start of `queued` is
 /// dropped: below the restored pins it would no longer be at the start, and `queue_items`
 /// would then miss the pin on its line.
-fn with_restored(queued: &str, items: &[String]) -> String {
+fn with_restored(queued: &str, items: &[String], waiting: &[String]) -> String {
+    // A hand-edited queue may contain repeated work. Reserve one copy per
+    // waiting occurrence before folding newly added pins into restored ones.
+    let mut remaining = std::collections::HashMap::new();
+    for item in waiting {
+        *remaining
+            .entry(crate::same_pin_text(item))
+            .or_insert(0usize) += 1;
+    }
+    let restored: std::collections::HashSet<_> =
+        items.iter().map(|s| crate::same_pin_text(s)).collect();
     let queued = queued.strip_prefix('\u{feff}').unwrap_or(queued);
     let mut text: String = items.iter().map(|i| format!("- {i}\n")).collect();
     for line in queued.split_inclusive('\n') {
         let item = line.trim().strip_prefix("- ").map(str::trim);
-        if !item.is_some_and(|item| items.iter().any(|restored| restored == item)) {
-            text.push_str(line);
+        if let Some(item) = item {
+            let key = crate::same_pin_text(item);
+            match remaining.get_mut(&key) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ if restored.contains(&key) => continue,
+                _ => {}
+            }
         }
+        text.push_str(line);
     }
     text
 }
@@ -919,6 +935,26 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_waiting_duplicates_and_folds_equivalent_new_pins() {
+        let original = ["A".to_string(), "B".to_string(), "A".to_string()];
+        let now = "- A\n- a\n- later\n";
+        assert_eq!(
+            restored_queue(now, &original[..1], &original[1..], &original),
+            "- A\n- A\n- later\n"
+        );
+        let pins = ["fix login".to_string(), "continue /tmp/work".to_string()];
+        assert_eq!(
+            restored_queue(
+                "- FIX  LOGIN\n- continue /tmp/work/\n- Continue /tmp/work\n",
+                &pins,
+                &[],
+                &pins
+            ),
+            "- fix login\n- continue /tmp/work\n- Continue /tmp/work\n"
+        );
+    }
+
+    #[test]
     fn queue_replacement_leaves_the_previous_file_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.md");
@@ -968,14 +1004,14 @@ mod tests {
     #[test]
     fn restoring_pins_above_a_byte_order_mark_keeps_the_pin_on_its_line() {
         let queued = "\u{feff}- a pin saved during the run\n";
-        let text = with_restored(queued, &["an older pin".to_string()]);
+        let text = with_restored(queued, &["an older pin".to_string()], &[]);
         assert_eq!(
             queue_items(&text),
             vec!["an older pin", "a pin saved during the run"]
         );
         assert!(!text.contains('\u{feff}'));
 
-        let same = with_restored(queued, &["a pin saved during the run".to_string()]);
+        let same = with_restored(queued, &["a pin saved during the run".to_string()], &[]);
         assert_eq!(queue_items(&same), vec!["a pin saved during the run"]);
     }
 
