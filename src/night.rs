@@ -878,7 +878,19 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     }
 
     for t in &mut task_list {
-        tasks::prepare(t, &date)?;
+        if let Err(error) = tasks::prepare(t, &date) {
+            if !pins.is_empty()
+                && let Err(restore) = tasks::restore_queue(&queued)
+            {
+                bail!(
+                    "could not prepare {}: {error:#}\ncould not restore {}: {restore}\npin them again: {}",
+                    t.slug,
+                    queue_path().display(),
+                    pins.join(" | ")
+                );
+            }
+            return Err(error.context(format!("could not prepare {}", t.slug)));
+        }
         let detail = if t.kind == "fix" {
             format!("· fix on branch {}", t.branch.as_deref().unwrap_or("?"))
         } else {

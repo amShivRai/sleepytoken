@@ -1477,3 +1477,35 @@ fn a_stop_check_that_finishes_after_wake_does_not_start_a_task() {
     let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
     assert!(!events.contains(r#""kind":"phase""#), "{events}");
 }
+
+#[test]
+fn failed_preparation_restores_selected_pins_in_order() {
+    let (_tmp, root, config) = setup();
+    let task = root.join("continued");
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(task.join("TASK.md"), "# Continue this\nKind: build\n").unwrap();
+    std::fs::write(task.join(".sleepytoken"), "occupied").unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let queue = root.join("state/queue.md");
+    let original = format!(
+        "- first pin\n- continue {}\n- waiting pin\n",
+        task.display()
+    );
+    std::fs::write(&queue, &original).unwrap();
+    let run = sleepytoken(&root, &config)
+        .args([
+            "run",
+            "--for",
+            "1m",
+            "--agents",
+            "steady",
+            "--max-tasks",
+            "2",
+            "--out",
+        ])
+        .arg(root.join("nights"))
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert_eq!(std::fs::read_to_string(queue).unwrap(), original);
+}
