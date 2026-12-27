@@ -260,6 +260,9 @@ const BUILTINS: &[Builtin] = &[
             "aider",
             "--yes-always",
             "--no-auto-commits",
+            // `--yes-always` would otherwise answer yes to adding `.aider*` to the repository's
+            // own `.gitignore`. sleepytoken keeps aider's files out of its checkpoints itself.
+            "--no-gitignore",
             "--message",
             "{prompt}",
         ],
@@ -956,6 +959,7 @@ command = ["/bin/echo"]
         assert!(!codex.iter().any(|a| a.contains("network_access")));
         assert!(!argv("gemini").contains(&"yolo".to_string()));
         assert!(!argv("qwen").contains(&"--yolo".to_string()));
+        assert!(argv("aider").contains(&"--no-gitignore".to_string()));
         // An agent with no restricted mode picks with its own command.
         let grok = agents.iter().find(|a| a.name == "grok").unwrap();
         assert_eq!(grok.picking().command, grok.command);

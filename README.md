@@ -207,8 +207,10 @@ Each task folder is its own local git repository, with one checkpoint commit per
 (`sleepytoken/2026-12-08-<task>`) and never pushed. The report says how to keep it, continue it the
 next night (`sleepytoken pin "continue <folder>"`), or throw it away. In a fix, `TASK.md`, `GRILL.md`,
 `SPEC.md`, `NOTES.md` and `DONE.md` are in the worktree's `.sleepytoken/` folder, apart from your own files. To keep
-that folder out of commits, the line `.sleepytoken/` is added to your repository's `.git/info/exclude`; delete the
-line when you have no fix worktree left. Checkpoint commits use
+that folder out of commits, the line `.sleepytoken/` is added to your repository's `.git/info/exclude`, with
+`/.aider.chat.history.md`, `/.aider.input.history` and `/.aider.tags.cache.v*` for the history and cache aider writes
+at the top; delete those lines when you have no fix worktree left. Checkpoints leave aider's files out even if your
+`.gitignore` lets them in. Checkpoint commits use
 `--no-verify`, so your repository's `pre-commit` and `commit-msg` hooks do not run on them and a
 failing check never loses work; run your hooks on the branch before you merge or push it.
 
