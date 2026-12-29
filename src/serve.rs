@@ -778,16 +778,23 @@ async function loadIdeas() {
 async function loadReport({ night, running }) {
   // The final report is written before the end event. Read it then, even if the
   // page already showed a copy from the middle of the night.
-  if (night === reportState.night && running === reportState.running) return;
-  const request = { night, running };
+  const same = night === reportState.night && running === reportState.running;
+  if (same && !reportState.retry) return;
+  const request = { night, running, misses: same ? reportState.misses : 0 };
   reportState = request;
   const box = document.getElementById('report');
   box.className = 'empty'; box.textContent = 'No report yet.';
   if (!night) return;
   const data = await getJSON('/api/report').catch(() => null);
-  if (request !== reportState || data?.error === 404) return;
+  if (request !== reportState) return;
+  if (data?.error === 404) {
+    // A finished report can be temporarily unreadable. Try two more polls.
+    request.misses++;
+    request.retry = !running && request.misses < 3;
+    return;
+  }
   // Retry a busy server or a different night on the next poll.
-  if (data?.night !== night) { reportState = {}; return; }
+  if (data?.night !== night) { request.retry = true; return; }
   box.className = '';
   box.textContent = data.report;
 }
